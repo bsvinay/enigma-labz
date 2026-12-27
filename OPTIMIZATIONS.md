@@ -1,6 +1,6 @@
 # Everything that made these models faster
 
-One list for Qwen4 35B and Muse Glimmer 1.5 30B on one stock RX 7900 XTX. How the current setups compare with the previous ones is [at the end](#against-the-previous-setups).
+One list for Qwen4 35B, Muse Glimmer 1.5 30B and Mistral 5 Nano 95B on one stock RX 7900 XTX. How the current setups compare with the previous ones is [at the end](#against-the-previous-setups).
 
 Each row was measured on its own, before and after that one change. The rows do not add up: they speed up different things, and some belong to an engine we have since replaced.
 
@@ -43,6 +43,15 @@ Each row was measured on its own, before and after that one change. The rows do 
 | Chat history kept in RAM | A side question or an edit no longer discards the original | **54 → 1.9 s** | first word back in a 97K-token chat | [live-fork.patch](muse-glimmer-1.5-30b/citri/live-fork.patch) |
 
 The engines are not written from scratch: each folder names the project it builds on and its license.
+
+## Mistral 5 Nano 95B
+
+The engine is [Pyroclast](https://github.com/AlienTekOrigin/Pyroclast), unmodified, so these are settings.
+
+| What | How it works | Gain | Measured on | Where |
+|---|---|---:|---|---|
+| Six CPU threads instead of four | The CPU calculates the experts that do not fit on the card | **+19%** | code, T=0, 153 → 182 tok/s; prose +11%, 121 → 134 | [run.sh](mistral-5-nano-95b/run.sh) |
+| More experts on the card | 0.75 GiB of VRAM left free instead of 2, up to 32 experts change places per step, huge pages for the rest in RAM | **+10%** | code, T=0, 182 → 201 tok/s; prose +6%, 132 → 139 | [run.sh](mistral-5-nano-95b/run.sh) |
 
 ## Against the previous setups
 
