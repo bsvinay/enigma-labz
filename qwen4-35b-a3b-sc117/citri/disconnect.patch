@@ -1,0 +1,44 @@
+--- a/core/citri/open_ai.rb
++++ b/core/citri/open_ai.rb
+@@ -273,7 +273,7 @@
+         end
+       end
+       if stream
+-        stream_response(base, chat, stream_options['include_usage'], live_timings && timings, generate, progress && timings)
++        stream_response(base, chat, stream_options['include_usage'], live_timings && timings, generate, timings, progress)
+       else
+         complete_response(base, chat, generate)
+       end
+@@ -288,7 +288,7 @@
+     end
+ 
+     # A callable body: the server passes it the connection once the headers are sent.
+-    def stream_response(base, chat, include_usage, live_timings, generate, progress)
++    def stream_response(base, chat, include_usage, live_timings, generate, timings, progress)
+       body = proc do |stream|
+         lock = Mutex.new
+         write = lambda do |data|
+@@ -299,9 +299,11 @@
+         # The chat UI abandons a stream that sends nothing for a few seconds, as
+         # while the model loads or a long prompt fills; SSE comments keep it alive.
+         stop = Queue.new
++        gone = false
+         keepalive = Thread.new do
+           write.call(": keepalive\n\n") while stop.pop(timeout: KEEPALIVE_SECONDS).nil?
+         rescue Cancelled
++          gone = true
+         end
+         send_event = ->(obj) { write.call("data: #{JSON.generate(obj)}\n\n") }
+         chunk = lambda do |field, value, finish, stats = nil|
+@@ -312,8 +314,10 @@
+         end
+         chunk.call(:role, 'assistant', nil) if chat
+         # With return_progress, report prefill progress as llama-server does.
++        # Without it, a client that went away during a long prompt still stops the reading.
++        timings.on_progress = ->(_) { raise Cancelled if gone }
+         if progress
+-          progress.on_progress = lambda do |fields|
++          timings.on_progress = lambda do |fields|
+             choice = chat ? {delta: {}} : {text: ''}
+             send_event.call(base.merge(choices: [choice.merge(index: 0, finish_reason: nil)], prompt_progress: fields))
+           end

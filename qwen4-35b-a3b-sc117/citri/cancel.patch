@@ -1,0 +1,31 @@
+--- a/core/citri/prompt_cache.rb
++++ b/core/citri/prompt_cache.rb
+@@ -245,6 +245,13 @@
+       @drafter&.rewind(draft)
+     end
+ 
++    # Undoes a prefill cut off between checkpoints: back to the last of them.
++    def back_to_checkpoint
++      join_pending_snapshot
++      position = @checkpoints.keys.max || 0
++      restore(position, @checkpoints[position])
++    end
++
+     def reusable(tokens, checkpoints, ids, boundary)
+       n = 0
+       max = [tokens.size,boundary].min
+--- a/engine/lib/citri/engine/qwen4/rx7900xtx/prompt_cache.rb
++++ b/engine/lib/citri/engine/qwen4/rx7900xtx/prompt_cache.rb
+@@ -62,11 +62,7 @@
+         rescue Cancelled
+           # The drafter may have skipped the prefix of this batch in
+           # anticipation of a sliding window that will never arrive.
+-          if @drafter
+-            @target.rewind(0,nil)
+-            @drafter.rewind(nil)
+-            self.checkpoints = {}
+-          end
++          back_to_checkpoint if @drafter
+           raise
+         end
+         next unless @drafter

@@ -2,11 +2,13 @@
 
 | Average tok/s | HIP, 11 Dec | [MTP](../README.md) | This setup |
 |---|---:|---:|---:|
-| **Code** | 155 | 300 | **465** |
-| **English prose** | 114 | 215 | **283** |
-| **Reading a 32.8K-token prompt** | 1,911 | 4,215 | **4,900** |
+| **Code** | 155 | 300 | **455** |
+| **English prose** | 114 | 215 | **280** |
+| **Reading a 32.8K-token prompt** | 1,911 | 4,215 | **4,960** |
 
-26 December 2026 for this setup (three runs), the others 22 December. T=0, one user. Code is seven tasks (Python, Rust, Java, JSON and a file edit), prose is three, up to 400 tokens each, server-side rates weighted by tokens. The HIP column is our tuned llama.cpp build with MTP drafts and Q4_0 KV, one run. All three use the same SC117 model file and a 450,560-token window. The MTP prefill run had 2K of the 32.8K tokens cached.
+After a restart, a chat with a 44K-token system message starts in **0.12 s instead of 16.3 s**.
+
+28 December 2026 for this setup (two runs), the others 22 December. T=0, one user. Code is seven tasks (Python, Rust, Java, JSON and a file edit), prose is three, up to 400 tokens each, server-side rates weighted by tokens. The HIP column is our tuned llama.cpp build with MTP drafts and Q4_0 KV, one run. All three use the same SC117 model file and a 450,560-token window. The MTP prefill run had 2K of the 32.8K tokens cached.
 
 **The fast lane for code.** Same weights, same 450,560-token window and same Q8_0 KV cache as our [MTP setup](../README.md), but with the DFlash2 drafter and our sampling patch: **+20 to 23%** overall and **+29 to 35%** on code, JSON and edits.
 
@@ -24,7 +26,7 @@
 | All of the above | 265 → **318** | 260 → **320** | 255 → **311** |
 | Polish prose | **198** → 157 | **198** → 159 | **194** → 173 |
 
-22 December 2026, stock card, one user. Two runs per engine in alternating order, up to 400 tokens per answer, server-side rates weighted by tokens. [Raw results](results/). These rows and the long chats below predate the latest patches. The averages above are from 26 December ([raw](results/common-test-26-dec.jsonl), [the build without `cheaper-rounds.patch`, in turn](results/common-test-26-dec-morning.jsonl)).
+22 December 2026, stock card, one user. Two runs per engine in alternating order, up to 400 tokens per answer, server-side rates weighted by tokens. [Raw results](results/). These rows and the long chats below predate the latest patches. The averages above are from 28 December ([raw](results/common-test-28-dec.jsonl), [our previous build, in turn](results/common-test-28-dec-before.jsonl)).
 
 | Long chats, T=0, code and English | 8K | 32K | 128K | 440K |
 |---|---:|---:|---:|---:|
@@ -36,7 +38,7 @@ One run per length, before [`block-cutoff.patch`](block-cutoff.patch) and everyt
 
 **Pick this one** for coding, structured output, edits and long sessions. **Pick [MTP](../README.md)** for Polish and other languages the drafter does not know well.
 
-| Our [first test](../README.md) of 12 December, T=0 | Then, MTP | Now |
+| Our [first test](../README.md) of 12 December, T=0 | Then, MTP | 26 December |
 |---|---:|---:|
 | Decode, median of four prompts, tok/s | 254.7 | **384.8** |
 | Python / English technical text, tok/s | 264.1 / 245.4 | **410.0 / 359.6** |
@@ -60,11 +62,19 @@ Same script and prompts, 26 December, average of three runs, one at 440K, [raw l
   * Steps that do not depend on each other run together, and every small step has its own pipeline, because fetching the code of one big shader took longer than running it.
   * The drafter scores only the 98,304 most frequent tokens. That covers 99.9% of code and English. When an answer uses rarer ones, it goes back to the whole vocabulary.
 
-  Three alternating pairs at T=0: code 408 → 465 tok/s, prose 245 → 283. The loss on 6,137 tokens of real text is the same, 0.4367 against 0.4367 (paired difference 0.0000 ± 0.0025).
+  Three alternating pairs at T=0: code 408 → 465 tok/s, prose 245 → 283 ([before](results/common-test-26-dec-morning.jsonl), [after](results/common-test-26-dec.jsonl)). The loss on 6,137 tokens of real text is the same, 0.4367 against 0.4367 (paired difference 0.0000 ± 0.0025).
 * **New chats behind the same system message start at once.** The engine could only go back to multiples of 8,192 tokens, so agents paid for their system message in every new chat. [`system-checkpoint.patch`](system-checkpoint.patch) saves the state right after it, from 1,024 tokens up. Behind 5,800 tokens the first token of a new chat came after **0.09 s instead of 1.38 s**, with no change in speed elsewhere. The idea is from Citri Muse 0.4.1. [Test](system_checkpoint_test.rb).
+* **No waiting after a restart or a closed tab.** The [server](server.rb) keeps the last system messages on disk and reads them ahead after a start. When a streaming client goes away in the middle of a long prompt, [`disconnect.patch`](disconnect.patch) stops the reading and [`cancel.patch`](cancel.patch) goes back to the last saved state instead of an empty cache. First token with a 44K-token system message, 28 December, one run:
+
+  | | Before | Now |
+  |---|---:|---:|
+  | First question, 45 s after a restart | 16.3 s | **0.12 s** |
+  | Next question after a client left during reading | 6.75 s | **0.18 s** |
+
+  The price shows when every question is a new chat without a system message: code 465 → 455 tok/s (−2.2%), prose 284 → 280 (−1.4%), because the server then moves the previous chat to system RAM. With a 55K-token system message writing was no slower (238 → 245 tok/s, within the spread of the runs), and reading went from 4,911 to 4,960. Two alternating runs at T=0.
 * **Going back to a long chat.** [`live-fork.patch`](live-fork.patch) keeps the original conversation in system RAM when you edit a message or ask a side question. Returning to a 121K-token chat took 0.8 s, against 30 s for reading it again.
 * **Our weights.** Two small patches let the engine use Unsloth's n-gram table from the main setup, so you download it once.
-* **Serving.** [`server.rb`](server.rb) adds forced and named tool calls.
+* **Serving.** [`server.rb`](server.rb) adds forced and named tool calls. A JSON `response_format` no longer fails: the model is asked for JSON in words, nothing enforces it, so check the answer.
 
 At T=0 the window width follows measured time, so a repeated prompt can give a slightly different answer. The MTP engine repeats exactly.
 
@@ -83,7 +93,9 @@ bash download-drafter.sh                                 # 0.8 GB
 bash run.sh
 ```
 
-The shaders need `glslc` from shaderc 2025.2 or later. Ubuntu 24.04 has an older one, so `build.sh` then downloads the Vulkan SDK (367 MB) and takes only the compiler from it. `JOBS` sets build parallelism (default 2). `PORT`, `CTX`, `CPUS`, `MODELS` and `CACHE_MIB` override the launcher.
+The shaders need `glslc` from shaderc 2025.2 or later. Ubuntu 24.04 has an older one, so `build.sh` then downloads the Vulkan SDK (367 MB) and takes only the compiler from it. `JOBS` sets build parallelism (default 2). `PORT`, `CTX`, `CPUS`, `MODELS`, `CACHE_MIB` and `SYSTEM_DIR` override the launcher. Upgrading? Stop the server, `git pull --ff-only`, `bash build.sh`, then `bash run.sh`.
+
+The server saves system messages of 4,096 tokens and more, with the tool list, as plain text in `~/.cache/citri/qwen4-sc117`. It keeps up to four, readable only by you, and reads the last two ahead after a start. Delete the folder to forget them, or set another one with `SYSTEM_DIR`. The server is meant for one user: chats share the cache.
 
 ```bash
 curl -fsS http://127.0.0.1:18796/health
@@ -94,6 +106,6 @@ OpenAI-compatible base URL `http://127.0.0.1:18796/v1`, model `qwen4-sc117`. **S
 
 ## What we verified
 
-This folder builds from scratch on Ubuntu 24.04, and the same scripts, with the downloaded drafter, ran on our card: Python 352, JSON 477 and file edits 586 tok/s at T=0; 345, 451 and 534 at T=0.7 (one run each of `bench.py`). On that machine Ruby and the Vulkan loader were already unpacked, so the `apt` line was tested only on the build machine.
+The first version of this folder was built from scratch on Ubuntu 24.04, and the same scripts, with the downloaded drafter, ran on our card: Python 352, JSON 477 and file edits 586 tok/s at T=0; 345, 451 and 534 at T=0.7 (one run each of `bench.py`). We have not repeated that full build with the patches of 28 December. We did check that all patches apply to the pinned sources and give the same shaders and Ruby files as the build on our card, except one line: ours does not check the drafter's `target_feature` label, because our older drafter file has none. On that machine Ruby and the Vulkan loader were already unpacked, so the `apt` line was tested only on the build machine.
 
 Patches: MIT, like Citri. Weights and drafter keep their own licenses.

@@ -28,6 +28,8 @@ if (( year * 100 + minor < 202502 )); then
     [[ -x bin/glslc ]] || tar -xJf vulkansdk-$sdk.tar.xz --strip-components=3 -C bin $sdk/x86_64/bin/glslc $sdk/x86_64/bin/spirv-val
     export PATH=$PWD/bin:$PATH
 fi
+# An older version of this recipe left patched sources here.
+rm -rf engine core
 mkdir -p engine/deps/llama.cpp engine/deps/qwen4-langfix engine/build core deps
 tar -xzf engine-c0b2cf2.tar.gz --strip-components=1 -C engine
 tar -xzf llama-60fe89e.tar.gz --strip-components=1 -C engine/deps/llama.cpp
@@ -35,7 +37,7 @@ tar -xzf core-30c9da622.tar.gz --strip-components=2 -C core --wildcards '*/lib/*
 patch --batch --fuzz=0 -d core -p2 < "$root/live-fork.patch"
 patch --batch --fuzz=0 -d engine/deps/llama.cpp -p1 < "$root/ngram-loader.patch"
 for p in ngram-shard sampled-window block-cutoff load-ahead prompt-kernels context-copy poll-short-runs cheaper-rounds; do patch --batch --fuzz=0 -d engine -p1 < "$root/$p.patch"; done
-patch --batch --fuzz=0 -p1 < "$root/system-checkpoint.patch"
+for p in system-checkpoint disconnect cancel; do patch --batch --fuzz=0 -p1 < "$root/$p.patch"; done
 gem_lib() {
     fetch "https://rubygems.org/gems/$1.gem" "$1.gem" "$2"
     tar -xOf "$1.gem" data.tar.gz | tar -xzf - -C deps lib

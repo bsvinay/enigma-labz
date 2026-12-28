@@ -35,6 +35,8 @@ tar -xzf engine-986a3d5.tar.gz --strip-components=1 -C engine
 tar -xzf llama.tar.gz --strip-components=1 -C engine/deps/llama.cpp
 tar -xzf core-30c9da622.tar.gz --strip-components=2 -C core --wildcards '*/lib/*'
 patch --batch --fuzz=0 -d core -p2 < "$root/live-fork.patch"
+for p in draft-tree newer-citri; do patch --batch --fuzz=0 -d engine -p1 < "$root/$p.patch"; done
+for p in system-checkpoint disconnect; do patch --batch --fuzz=0 -p1 < "$root/$p.patch"; done
 gem_lib() {
     fetch "https://rubygems.org/gems/$1.gem" "$1.gem" "$2"
     tar -xOf "$1.gem" data.tar.gz | tar -xzf - -C deps lib
@@ -43,7 +45,6 @@ gem_lib rack-3.2.9 8235c1d08f0c461bedcff4413bbeba888173e5b09e1332ae951c98f0ee460
 gem_lib rackup-2.3.1 6c79c26753778e90983761d677a48937ee3192b3ffef6bc963c0950f94688868
 gem_lib webrick-1.9.2 beb4a15fc474defed24a3bda4ffd88a490d517c9e4e6118c3edce59e45864131
 cd engine
-patch --batch --fuzz=0 -p1 < "$root/draft-tree.patch"
 JOBS=${JOBS:-2} rake compile
 for shader in build/*.spv; do spirv-val --target-env vulkan1.3 "$shader"; done
 ruby --disable-gems -Ilib -I../core -I../deps/lib -rrack -rrackup -rwebrick -rcitri/engine/museglimmer15/rx7900xtx -e 'puts Citri::Engine::MuseGlimmer15::RX7900XTX'

@@ -1,3 +1,16 @@
+diff --git a/diagnostics/muse-components b/diagnostics/muse-components
+index 1f64827..94f9333 100755
+--- a/diagnostics/muse-components
++++ b/diagnostics/muse-components
+@@ -140,7 +140,7 @@ def measure(mode, target_path, draft_path)
+       t = clock
+       v.verify(ids.last(width))
+       elapsed = clock - t
+-      v.commit(1)
++      v.commit([0])
+       elapsed
+     end.drop(10)) * 1e3
+   end
 diff --git a/ext/citri/engine/museglimmer15/rx7900xtx/shaders.mk b/ext/citri/engine/museglimmer15/rx7900xtx/shaders.mk
 index 9fa2e45..bf470cf 100644
 --- a/ext/citri/engine/museglimmer15/rx7900xtx/shaders.mk

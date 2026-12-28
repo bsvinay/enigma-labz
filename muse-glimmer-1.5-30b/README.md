@@ -2,16 +2,22 @@
 
 | Average tok/s | Our HIP setup | Now |
 |---|---:|---:|
-| **Code** | 114 | **287** |
-| **English prose** | 63 | **140** |
-| **Reading a 30K-token prompt** | 758 | **1,226** |
-| Reading a 119K-token prompt | 631 | **1,029** |
+| **Code** | 114 | **262** |
+| **English prose** | 63 | **139** |
+| **Reading a 30K-token prompt** | 758 | **1,313** |
+| Reading a 119K-token prompt | 631 | **1,029** ¹ |
 
-500,000-token window, one stock 24 GB card, DFlash2 drafting. 26 December 2026, T=0, low reasoning, one user. Code is seven tasks (Python, Rust, Java, JSON and a file edit), prose is three. Up to 800 tokens per answer, reasoning included, server-side rates weighted by tokens. Two runs now, one for HIP. Raw results: [now](citri/common-test.jsonl), [HIP](citri/speed.jsonl), [our 24 December build on the same day](citri/common-test-24-dec-build.jsonl)
+A new chat behind a 63K-token system message starts in **0.35 s instead of 54 s**.
+
+500,000-token window, one stock 24 GB card, DFlash2 drafting. 28 December 2026, T=0, low reasoning, one user. Code is seven tasks (Python, Rust, Java, JSON and a file edit), prose is three. Up to 800 tokens per answer, reasoning included, server-side rates weighted by tokens. Two runs now, one for HIP. Raw results: [now](citri/common-test.jsonl), [HIP](citri/speed.jsonl), [our previous build on the same day](citri/common-test-28-dec-before.jsonl)
+
+**Why code says 262 and not 287, as on 26 December:** Muse gets today's date in its prompt, so every day it writes other answers, and drafts fit some texts better than others. The build of 26 December gave 287 that day and 254 a day later. Compare builds only within one day: on 28 December the previous build gave 266 in code, 139 in prose and 1,235 in reading.
+
+¹ 26 December, before the faster reading below.
 
 **Custom inference setup by Enigma LABZ, built on [Citri](https://github.com/kazuho/citri-museglimmer15-rx7900xtx) by Kazuho Oku**, who wrote the Vulkan engine and its DFlash2 decoding (MIT). Both setups use the same [Unsloth UD-Q4_K_XL and DFlash2 Q4_K_M files](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/tree/2f2d818a542e31d00203291df69713c8fbbf11bf). **The KV formats differ**: Citri keeps 16-bit KV in 39 sliding layers and 4-bit KV in 13 full-attention layers, so the answers differ too. If you require Q8_0 KV, keep [HIP](#hip-with-q8_0-kv).
 
-| Our first test of 19 December, T=0 | Then, HIP | Now |
+| Our first test of 19 December, T=0 | Then, HIP | 26 December |
 |---|---:|---:|
 | Python / technical text, visible tok/s | 134.9 / 77.6 | **329.2 / 154.3** |
 | Reading 8K / 34K / 118K tokens, tok/s | 801 / 761 / 637 | **1,339 / 1,230 / 1,029** |
@@ -21,7 +27,24 @@ Same prompts and [`bench.py`](bench.py), 26 December, [raw rows](19-dec-test-now
 
 ## What we changed
 
-* **Newest, 26 December: code +27%, prose +26%, 3.4 GiB less VRAM.** We moved to [a newer Citri](https://github.com/kazuho/citri-museglimmer15-rx7900xtx/commit/986a3d5), where Kazuho Oku made the check of 16 drafted tokens much cheaper (about 22 ms in a short chat) and the memory plan smaller. Our tree of drafts and the 1,024-token batches run on top, in one patch: [`draft-tree.patch`](citri/draft-tree.patch). Two alternating runs at T=0: code 226 → 287 tok/s, prose 111 → 140, reading 1,165 → 1,226. Our tree was also 10% faster on code than the one in Citri 0.4.1 (287 against 261). On 60 plain questions about a 100K-token text it got 57 right, the previous build 56. The points below describe how the earlier builds got there, measured on those builds.
+* **Newest, 28 December: reading +6.3%.** [`newer-citri.patch`](citri/newer-citri.patch) brings four pull requests from Citri Muse, from around its 0.4.2 release, to our build. [20](https://github.com/kazuho/citri-museglimmer15-rx7900xtx/pull/20) and [22](https://github.com/kazuho/citri-museglimmer15-rx7900xtx/pull/22) are by qkkk8402, [13](https://github.com/kazuho/citri-museglimmer15-rx7900xtx/pull/13) and [24](https://github.com/kazuho/citri-museglimmer15-rx7900xtx/pull/24) by unimo-chan.
+  * Reading works in tiles of 64 tokens and 4 waves, which take half the shared memory, so several fit on one compute unit (20).
+  * A check of 16 drafted tokens waits at one barrier less: 22.8 → 22.0 ms (22).
+  * The attention gate is calculated next to attention, not before it (13, that part only).
+  * A new chat reuses its block of zeros instead of making 140 MiB of them (24).
+
+  Two alternating runs at T=0: reading 1,235 → 1,313 tok/s, prose 139 → 139. With a 48K-token system message and high reasoning, writing went from 121.8 to 127.0 tok/s (+4.2%). The code average went from 266 to 262: the new shaders round differently, so the answers differ. Rust and the file edit got worse texts for drafting, the other tasks were faster or about the same.
+* **New chats behind the same system message start at once.** [`system-checkpoint.patch`](citri/system-checkpoint.patch) saves the state right after the system message. The [server](citri/server.rb) also keeps the last ones on disk and reads them ahead after a start. One run on 27 December, a 63K-token system message, T=0 ([raw](citri/system-message.jsonl)):
+
+  | First token | Before | Now |
+  |---|---:|---:|
+  | New chat, same system message | up to 54 s | **0.35 s** |
+  | First question after a restart, once the reading ahead is done (56 s) | 54 s | **0.30 s** |
+  | First question 6 s after a restart | 54 s | 48.7 s |
+
+  Writing speed did not change: every task of the common test within 0.3%.
+* **A closed tab stops the reading.** When a streaming client went away in the middle of a long prompt, the engine read it to the end and the next question waited. [`disconnect.patch`](citri/disconnect.patch) stops it and goes back to the last saved state. With a 41K-token system message the next question started after **0.29 s instead of 33 s** (28 December, one run).
+* **26 December: code +27%, prose +26%, 3.4 GiB less VRAM.** We moved to [a newer Citri](https://github.com/kazuho/citri-museglimmer15-rx7900xtx/commit/986a3d5), where Kazuho Oku made the check of 16 drafted tokens much cheaper (about 22 ms in a short chat) and the memory plan smaller. Our tree of drafts and the 1,024-token batches run on top, in one patch: [`draft-tree.patch`](citri/draft-tree.patch). Two alternating runs at T=0: code 226 → 287 tok/s, prose 111 → 140, reading 1,165 → 1,226 ([before](citri/common-test-24-dec-build.jsonl), [after](citri/common-test-26-dec.jsonl)). Our tree was also 10% faster on code than the one in Citri 0.4.1 (287 against 261). On 60 plain questions about a 100K-token text it got 57 right, the previous build 56. The points below describe how the earlier builds got there, measured on those builds.
 * **Reading prompts, +21% at 30K and +16% at 119K** over our Citri build from 20 December. Attention used to be split across the whole 500K window, even the empty part. Now the splits follow the prompt. The prompt batch also grew from 512 to 1,024 tokens.
 * **A tree of drafts: prose +19%, code +8%.** The drafter used to propose one continuation. Now the fifteen proposals form a tree: one long chain where it is sure, several alternatives where it hesitates, and one pass of the model checks them all. Two alternating runs at T=0: prose 96.0 → 114.5 tok/s, code 200.8 → 216.9. Every token is still a plain sample of the target model, and the tree only decides which passes can be skipped, so the distribution stays the same at any temperature. [`draft-tree.patch`](citri/draft-tree.patch), [test](citri/draft_tree_test.rb). It replaced the length rule described below.
 * **Reading, another +6% at 30K and +8% at 119K.** Attention asks for the next keys and values while it multiplies the current ones, and matrix tiles are 64 rows tall when the driver runs these shaders in CU mode (that part is from Citri 0.1.3). [`prefill.patch`](https://github.com/jarojarojaro-jaro/enigma-labz/blob/78f16405eb61d2fe8284bf642658a51639af95f5/muse-glimmer-1.5-30b/citri/prefill.patch). The top 20 candidates were identical at 96 of 96 places in a long text.
@@ -29,7 +52,7 @@ Same prompts and [`bench.py`](bench.py), 26 December, [raw rows](19-dec-test-now
 * **Cheaper long drafts, +10% on code, JSON and edits.** Before every matrix product the shader compiler took packed weights apart byte by byte and rebuilt them: 493 permutes for 32 products. [`whole-words.patch`](https://github.com/jarojarojaro-jaro/enigma-labz/blob/78f16405eb61d2fe8284bf642658a51639af95f5/muse-glimmer-1.5-30b/citri/whole-words.patch) assigns whole words instead. Checking 16 drafted tokens went from 31.7 to 26.8 ms with the same logits. The other points here were measured before it.
 * **Faster follow-ups.** A new question about the same 30K-token text starts in **0.6 s instead of 7 s**, and a short chat in 0.37 s instead of 0.55 s. Short remainders no longer run a whole padded batch.
 * **Going back to a long chat.** Editing an earlier message or asking a side question used to throw away the end of the conversation. Now it stays in system RAM. On a 96K-token chat, first text after going back came in **1.8 s** after an edit and 2.0 s after a side question, against 100.6 s for reading it again. All answers were right. [Measurements](citri/branch.jsonl)
-* **Serving.** [Our API adapter](citri/server.rb) adds `/tokenize`, `/apply-template`, engine details in `/props` and required or named tool calls.
+* **Serving.** [Our API adapter](citri/server.rb) adds `/tokenize`, `/apply-template`, engine details in `/props` and required or named tool calls. A JSON `response_format` no longer fails: the model is asked for JSON in words, nothing enforces it, so check the answer. `reasoning_effort` of `none`, `off` or `minimal` means `low`, and a tool name written as `bash.bash` is accepted.
 
 The patches of the earlier builds are in the history of this repository, the cache changes in [`live-fork.patch`](citri/live-fork.patch).
 
@@ -54,6 +77,8 @@ bash run.sh
 The shaders need `glslc` from shaderc 2025.2 or later. Ubuntu 24.04 has an older one, so `build.sh` then downloads the Vulkan SDK (367 MB) and takes only the compiler from it. If the card also drives a display and memory runs out, start with `CITRI_PREFILL_BATCH=512 bash run.sh`: it needs about 0.5 GiB less.
 
 Upgrading? Stop the server, `git pull --ff-only`, `bash build.sh`, then `bash run.sh`. Reuse `weights/`. `bash download.sh` verifies existing files and resumes partial transfers. Set `JOBS` to change build parallelism (default 2). `CPUS=0-3 PORT=8081 bash run.sh` overrides CPU affinity and port. Use the same `PORT` for `bench.py`. Both servers listen on loopback only.
+
+The Citri server saves system messages of 4,096 tokens and more, with the tool list, as plain text in `~/.cache/citri/muse-glimmer-1.5-30b`. It keeps up to four, readable only by you, and reads the last two ahead after a start. Delete the folder to forget them, or set another one with `SYSTEM_DIR`. The server is meant for one user: chats share the cache.
 
 ## HIP with Q8_0 KV
 
@@ -88,7 +113,7 @@ OpenAI-compatible base URL `http://127.0.0.1:8080/v1`, model `muse-glimmer-1.5-3
 
 It times only visible text and counts reasoning as waiting. Same script and settings on all three setups: T=0, seed 1, low reasoning, answers run to their natural end.
 
-| | HIP | Citri, 20 Dec | Now |
+| | HIP | Citri, 20 Dec | Citri, 22 Dec |
 |---|---:|---:|---:|
 | Python LRU + tests, visible tok/s | 134.9 | 196.5 | **211.5** |
 | Lighthouse story | 50.8 | **68.1** | 65.3 |
@@ -96,11 +121,11 @@ It times only visible text and counts reasoning as waiting. Same script and sett
 | First visible text, s | 2.3 / 2.0 / 2.1 | 2.4 / 2.3 / 1.7 | **1.5 / 1.3 / 0.6** |
 | All three, visible tokens per second of waiting | 88.7 | 118.5 | **134.4** |
 
-[HIP and 20 December](citri/launchers.jsonl), [now](citri/bench.jsonl). One run per setup, and the answers differ, so a few percent either way is noise.
+[HIP and 20 December](citri/launchers.jsonl), [22 December](citri/bench.jsonl). One run per setup, and the answers differ, so a few percent either way is noise.
 
 ## What we verified
 
-`build.sh` runs from scratch on Ubuntu 24.04, and the statistical test passes there. The numbers above come from the same patched sources on our card, with a native extension built from the same C code. Tool calls, streaming and switching temperature were checked over the API.
+`build.sh` ran from scratch on Ubuntu 24.04 with the 26 December patches, and the statistical test passed there. We have not repeated that full build with the three patches of 27 and 28 December. We did check that all patches apply to the pinned sources and give the same Ruby, C and shader files as the build on our card, which the numbers come from. Tool calls, streaming and switching temperature were checked over the API.
 
 ## What the HIP patches do
 

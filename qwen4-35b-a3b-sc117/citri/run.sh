@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Overrides: PORT, CTX, CPUS, MODELS, CACHE_MIB.
+# Overrides: PORT, CTX, CPUS, MODELS, CACHE_MIB, SYSTEM_DIR.
 set -euo pipefail
 cd "$(dirname "$0")"
 MESA_ENV="${MESA_ENV:-$HOME/.local/vk26/env26.sh}"

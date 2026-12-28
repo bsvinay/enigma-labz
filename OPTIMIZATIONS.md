@@ -19,6 +19,8 @@ Each row was measured on its own, before and after that one change. The rows do 
 | Kernels reshaped for this model | Workgroup shapes for 4 columns, shared weight reads, wider mixer groups, mapped n-gram table | **+7%** | decode, T=0, 243.2 → 259.2 | [0016](qwen4-35b-a3b-sc117/patches/0016-Populate-n-gram-table-and-profile-4-columns.patch), [0019](qwen4-35b-a3b-sc117/patches/0019-S6-share-adjacent-IQ3_S-expert-reads-and-mix-8-posit.patch) |
 | The CPU stays awake | Short GPU runs are polled instead of waited for: a sleeping core woke up 0.3 to 0.4 ms late, every round. One core is busy while the model writes | **+3%** | code, T=0, 395 → 407 tok/s; prose +2%, reading +2% | [poll-short-runs.patch](qwen4-35b-a3b-sc117/citri/poll-short-runs.patch) |
 | New chats go on from the system message | A saved state right after it, whatever its length | **1.38 → 0.09 s** | first token of a new chat behind a 5,800-token system message | [system-checkpoint.patch](qwen4-35b-a3b-sc117/citri/system-checkpoint.patch) |
+| System message read ahead after a start | The server keeps the last system messages on disk and reads them before the first question comes. Costs 2% on code and 1% on prose when every question is a new chat without a system message | **16.3 → 0.12 s** | first token 45 s after a restart, 44K-token system message | [server.rb](qwen4-35b-a3b-sc117/citri/server.rb) |
+| A closed tab stops the reading | When the client goes away, the engine stops reading and goes back to the last saved state | **6.75 → 0.18 s** | first token of the next question, 44K-token system message | [disconnect.patch](qwen4-35b-a3b-sc117/citri/disconnect.patch), [cancel.patch](qwen4-35b-a3b-sc117/citri/cancel.patch) |
 | Copying straight from your file | Drafts are taken from matching text in the prompt | **+6%** | rewriting a file | [0015](qwen4-35b-a3b-sc117/patches/0015-Adaptive-MTP-and-bounded-hybrid-suffix.patch) |
 | Expert steps merged into one pass | Gate, up and SwiGLU in one dispatch: 78 fewer per window | **+4%** | decode, T=0, 231.1 → 239.9 | [0012](qwen4-35b-a3b-sc117/patches/0012-Add-AMD_ENGINE_MVR_IQ_FUSED_GU-1-fused-MoE-gate-up-s.patch) |
 | Loading ahead | The next weights and inputs travel while the card multiplies the current ones, and shared-memory rows are 34 words apart | **+4.9%** | reading 128K tokens, 4,111 → 4,314 tok/s; +4.7% at 440K; same state checksums | [load-ahead.patch](qwen4-35b-a3b-sc117/citri/load-ahead.patch) |
@@ -31,6 +33,9 @@ Each row was measured on its own, before and after that one change. The rows do 
 | Vulkan engine instead of HIP | A Vulkan engine for this model, with our memory plan | **+56%** | code, T=0, 114.2 → 178.4 | [citri](muse-glimmer-1.5-30b/citri/) |
 | A tree of drafts | 15 proposals branch where the drafter hesitates, and one pass checks them all | **+19%** | prose, T=0, 96.0 → 114.5 tok/s; code +8%, 200.8 → 216.9 | [draft-tree.patch](muse-glimmer-1.5-30b/citri/draft-tree.patch) |
 | Cheaper checks of 16 drafts | A newer Citri by Kazuho Oku checks 16 drafted tokens in about 22 ms and needs less memory; our tree of drafts runs on top | **+27%** | code, T=0, 226 → 287 tok/s; prose +26%, 111 → 140; peak VRAM −3.4 GiB | [citri](muse-glimmer-1.5-30b/citri/) |
+| New chats go on from the system message | A saved state right after it. The server also keeps the last system messages on disk and reads them ahead after a start | **54 → 0.35 s** | first token of a new chat behind a 63K-token system message; 54 → 0.30 s after a restart, once it is read ahead | [system-checkpoint.patch](muse-glimmer-1.5-30b/citri/system-checkpoint.patch), [server.rb](muse-glimmer-1.5-30b/citri/server.rb) |
+| A closed tab stops the reading | When the client goes away, the engine stops reading and goes back to the last saved state | **33 → 0.29 s** | first token of the next question, 41K-token system message | [disconnect.patch](muse-glimmer-1.5-30b/citri/disconnect.patch) |
+| Smaller reading tiles, shorter checks | Tiles of 64 tokens and 4 waves take half the shared memory, so several fit on one compute unit; a check of 16 drafts waits at one barrier less (Citri Muse pull requests 13, 20, 22 and 24) | **+6.3%** | reading 30K tokens, 1,235 → 1,313 tok/s; writing behind a 48K-token system message, high reasoning, +4.2%, 121.8 → 127.0; prose unchanged; code −1.6%, with other answers | [newer-citri.patch](muse-glimmer-1.5-30b/citri/newer-citri.patch) |
 | Reading the 8-bit cache directly | Verification unpacks Q8_0 keys and values inside the matrix tile instead of converting the whole history first, plus a cheaper mask (HIP) | **+18%** | decode with 496K tokens in context | [long-context.patch](muse-glimmer-1.5-30b/long-context.patch) |
 | Leaner memory plan, 2× batches | No buffers for steps the engine already fuses, so 512-token batches fit | **+15%** | reading 21K tokens, 808 → 931 tok/s | [citri](muse-glimmer-1.5-30b/citri/) |
 | Attention split by prompt, not window | 16 parts of the filled history instead of 62 of the whole window | **+10.5%** | reading 64K tokens, 955 → 1,055 tok/s | [speed.patch](https://github.com/jarojarojaro-jaro/enigma-labz/blob/78f16405eb61d2fe8284bf642658a51639af95f5/muse-glimmer-1.5-30b/citri/speed.patch) |
@@ -55,14 +60,16 @@ The engine is [Pyroclast](https://github.com/AlienTekOrigin/Pyroclast), unmodifi
 
 ## Against the previous setups
 
-![Decode on code against our previous setups: Qwen4 35B +55%, Muse Glimmer 1.5 30B +152%](assets/speed.png)
+![Decode on code against our previous setups, 26 December: Qwen4 35B +55%, Muse Glimmer 1.5 30B +152%](assets/speed.png)
+
+The picture shows the builds of 26 December, the table those of 28 December.
 
 | Average tok/s, before → now | Code | English prose | Reading a 30K prompt | Window |
 |---|---:|---:|---:|---:|
-| [Qwen4 35B](qwen4-35b-a3b-sc117/citri/) | 300 → **465** (+55%) | 215 → **283** (+32%) | 4,215 → **4,900** (+16%) | 450K |
-| [Muse Glimmer 1.5 30B](muse-glimmer-1.5-30b/) | 114 → **287** (+152%) | 63 → **140** (+122%) | 758 → **1,226** (+62%) | 500K |
+| [Qwen4 35B](qwen4-35b-a3b-sc117/citri/) | 300 → **455** (+52%) | 215 → **280** (+30%) | 4,215 → **4,960** (+18%) | 450K |
+| [Muse Glimmer 1.5 30B](muse-glimmer-1.5-30b/) | 114 → **262** (+130%) | 63 → **139** (+120%) | 758 → **1,313** (+73%) | 500K |
 
-26 December 2026 for the current setups (three runs for Qwen4, two for Glimmer), stock card, one user, T=0. **Before** is what we showed last for each model: the [Vulkan + MTP setup](qwen4-35b-a3b-sc117/README.md) for Qwen4, first posted on 12 December, and our [HIP setup](muse-glimmer-1.5-30b/README.md#hip-with-q8_0-kv) for Glimmer from 19 and 20 December. Both were measured again on 22 December on the same tasks as the new setups, so these averages differ from the headline numbers we posted back then (254 tok/s for Qwen4, 135 on Python for Glimmer).
+28 December 2026 for the current setups (two runs each), stock card, one user, T=0. Glimmer gets today's date in its prompt, so its answers and its code rate change from day to day: the 26 December build gave 287 that day and 254 the next. **Before** is what we showed last for each model: the [Vulkan + MTP setup](qwen4-35b-a3b-sc117/README.md) for Qwen4, first posted on 12 December, and our [HIP setup](muse-glimmer-1.5-30b/README.md#hip-with-q8_0-kv) for Glimmer from 19 and 20 December. Both were measured again on 22 December on the same tasks as the new setups, so these averages differ from the headline numbers we posted back then (254 tok/s for Qwen4, 135 on Python for Glimmer).
 
 Code is seven tasks (Python, Rust, Java, JSON and a file edit), prose is three. Qwen4 answers without thinking, up to 400 tokens; Glimmer with low reasoning, up to 800, reasoning included. Answers differ between setups. Raw results: [Qwen4](qwen4-35b-a3b-sc117/citri/results/), [Glimmer](muse-glimmer-1.5-30b/citri/common-test.jsonl).
 

@@ -1,0 +1,10 @@
+{"step": "load", "s": 12.7}
+{"step": "new chat, system never read", "first": 54.54, "cached": 0, "read": 62784, "read_tps": 1159, "out": 82, "tps": 115.0, "per_draft": 0.174, "progress": 69}
+{"step": "another chat, same system", "first": 0.35, "cached": 62775, "read": 21, "read_tps": 157, "out": 500, "tps": 99.3, "per_draft": 0.136, "progress": 4}
+{"step": "the same without any cache", "first": 53.95, "cached": 0, "read": 62796, "read_tps": 1169, "out": 500, "tps": 87.3, "per_draft": 0.11, "progress": 70}
+{"step": "cut off while reading", "cut": 16, "progress": 21}
+{"step": "asked again after the cut", "first": 11.86, "cached": 16384, "read": 12363, "read_tps": 1181, "out": 51, "tps": 157.2, "per_draft": 0.248, "progress": 20}
+{"step": "load", "s": 12.8}
+{"step": "restart, question after 6 s", "first": 48.73, "cached": 8192, "read": 54592, "read_tps": 1131, "out": 82, "tps": 114.9, "per_draft": 0.174, "progress": 61}
+{"step": "load", "s": 12.8}
+{"step": "restart, question after the read-ahead", "first": 0.3, "cached": 62775, "read": 9, "read_tps": 90, "out": 82, "tps": 114.8, "per_draft": 0.174, "progress": 3}
