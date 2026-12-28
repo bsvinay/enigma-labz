@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B (SC117 uncensored) on one RX 7900 XTX: 259 t/s, 450K context
 
-> **Writing code? Use the [DFlash2 setup](citri/).** Same weights and window: 409 tok/s on Python, 527 on JSON and 729 on a file edit at T=0, and it reads long documents faster too. The setup on this page (MTP) is for Polish and other languages the drafter does not know well.
+> **Writing code? Use the [DFlash2 setup](citri/).** Same weights and window: 420 tok/s on Python, 535 on JSON and 717 on a file edit at T=0, and it reads long documents faster too. The setup on this page (MTP) is for Polish and other languages the drafter does not know well.
 
 One consumer Radeon, factory clocks, a 35B MoE model with a 450 560-token context fully in VRAM:
 

@@ -37,7 +37,7 @@ tar -xzf core-30c9da622.tar.gz --strip-components=2 -C core --wildcards '*/lib/*
 patch --batch --fuzz=0 -d core -p2 < "$root/live-fork.patch"
 patch --batch --fuzz=0 -d engine/deps/llama.cpp -p1 < "$root/ngram-loader.patch"
 for p in ngram-shard sampled-window block-cutoff load-ahead prompt-kernels context-copy poll-short-runs cheaper-rounds; do patch --batch --fuzz=0 -d engine -p1 < "$root/$p.patch"; done
-for p in system-checkpoint disconnect cancel; do patch --batch --fuzz=0 -p1 < "$root/$p.patch"; done
+for p in system-checkpoint disconnect cancel short-chats; do patch --batch --fuzz=0 -p1 < "$root/$p.patch"; done
 gem_lib() {
     fetch "https://rubygems.org/gems/$1.gem" "$1.gem" "$2"
     tar -xOf "$1.gem" data.tar.gz | tar -xzf - -C deps lib

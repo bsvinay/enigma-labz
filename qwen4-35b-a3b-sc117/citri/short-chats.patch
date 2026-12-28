@@ -1,0 +1,21 @@
+--- a/core/citri/prompt_cache.rb
++++ b/core/citri/prompt_cache.rb
+@@ -90,6 +90,9 @@
+   class PromptCache
+     Cancelled = Citri::Cancelled
+     SPACING = 8192
++    # Reading up to this many tokens again costs less than copying a conversation
++    # to host memory while the next answer already runs.
++    SHORT = 2048
+     Parked = Struct.new(:key, :tokens, :kv, :state, :checkpoints, :bytes)
+     attr_reader :cached_tokens
+ 
+@@ -276,7 +279,7 @@
+       if best
+         @parked.delete_if { |entry| entry.equal?(best) }
+         resume(best,position)
+-      elsif !live.empty? && (key != @key || (reuse && !key && active*2 < live.size) ||
++      elsif !live.empty? && (key != @key || (reuse && !key && active*2 < live.size && live.size-active > SHORT) ||
+                              (reuse && live.size-active > SPACING))
+         # Rewinding the live sequence in place would drop its tail. Park it when
+         # returning to it would cost more than one checkpoint gap to read again.

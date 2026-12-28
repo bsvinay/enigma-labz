@@ -2,9 +2,9 @@
 
 | Average tok/s | HIP, 11 Dec | [MTP](../README.md) | This setup |
 |---|---:|---:|---:|
-| **Code** | 155 | 300 | **455** |
-| **English prose** | 114 | 215 | **280** |
-| **Reading a 32.8K-token prompt** | 1,911 | 4,215 | **4,960** |
+| **Code** | 155 | 300 | **466** |
+| **English prose** | 114 | 215 | **288** |
+| **Reading a 32.8K-token prompt** | 1,911 | 4,215 | **4,976** |
 
 After a restart, a chat with a 44K-token system message starts in **0.12 s instead of 16.3 s**.
 
@@ -26,7 +26,7 @@ After a restart, a chat with a 44K-token system message starts in **0.12 s inste
 | All of the above | 265 → **318** | 260 → **320** | 255 → **311** |
 | Polish prose | **198** → 157 | **198** → 159 | **194** → 173 |
 
-22 December 2026, stock card, one user. Two runs per engine in alternating order, up to 400 tokens per answer, server-side rates weighted by tokens. [Raw results](results/). These rows and the long chats below predate the latest patches. The averages above are from 28 December ([raw](results/common-test-28-dec.jsonl), [our previous build, in turn](results/common-test-28-dec-before.jsonl)).
+22 December 2026, stock card, one user. Two runs per engine in alternating order, up to 400 tokens per answer, server-side rates weighted by tokens. [Raw results](results/). These rows and the long chats below predate the latest patches. The averages above are from 28 December ([raw](results/common-test-28-dec.jsonl), [the build of 26 December on the same day](results/common-test-28-dec-before.jsonl)).
 
 | Long chats, T=0, code and English | 8K | 32K | 128K | 440K |
 |---|---:|---:|---:|---:|
@@ -71,7 +71,7 @@ Same script and prompts, 26 December, average of three runs, one at 440K, [raw l
   | First question, 45 s after a restart | 16.3 s | **0.12 s** |
   | Next question after a client left during reading | 6.75 s | **0.18 s** |
 
-  The price shows when every question is a new chat without a system message: code 465 → 455 tok/s (−2.2%), prose 284 → 280 (−1.4%), because the server then moves the previous chat to system RAM. With a 55K-token system message writing was no slower (238 → 245 tok/s, within the spread of the runs), and reading went from 4,911 to 4,960. Two alternating runs at T=0.
+  At first this cost 2% on code when every question was a new chat, because the server copied the previous chat to system RAM while the next answer was already running. [`short-chats.patch`](short-chats.patch) stops that for chats of up to 2,048 tokens: reading them again is cheaper. Two runs of each build on 28 December, T=0: code [465](results/common-test-28-dec-before.jsonl) → [455](results/common-test-28-dec-midday.jsonl) → [466](results/common-test-28-dec.jsonl) tok/s, prose 284 → 280 → 288.
 * **Going back to a long chat.** [`live-fork.patch`](live-fork.patch) keeps the original conversation in system RAM when you edit a message or ask a side question. Returning to a 121K-token chat took 0.8 s, against 30 s for reading it again.
 * **Our weights.** Two small patches let the engine use Unsloth's n-gram table from the main setup, so you download it once.
 * **Serving.** [`server.rb`](server.rb) adds forced and named tool calls. A JSON `response_format` no longer fails: the model is asked for JSON in words, nothing enforces it, so check the answer.
