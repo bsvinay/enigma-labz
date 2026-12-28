@@ -1,0 +1,2065 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ba23fb5..3bca89f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -20,6 +20,7 @@ add_executable(cpm5
+     src/tokenizer.cpp
+     src/chat_template.cpp
+     src/server.cpp
++    src/elastic.cu
+     src/weights.cu
+     src/kernels.cu
+     src/attention.cu
+@@ -28,9 +29,16 @@ add_executable(cpm5
+ )
+ 
+ target_include_directories(cpm5 PRIVATE src)
+-target_link_libraries(cpm5 PRIVATE CUDA::cudart CUDA::cublas ws2_32)
++target_link_libraries(cpm5 PRIVATE CUDA::cudart CUDA::cublas $<$<PLATFORM_ID:Windows>:ws2_32> $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>)
+ 
++if(WIN32)
+ target_compile_options(cpm5 PRIVATE
+     $<$<COMPILE_LANGUAGE:CXX>:/O2 /W3 /EHsc /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS>
+     $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math -lineinfo -Xcompiler=/O2,/EHsc,/DNOMINMAX,/DWIN32_LEAN_AND_MEAN,/D_CRT_SECURE_NO_WARNINGS>
+ )
++else()
++target_compile_options(cpm5 PRIVATE
++    $<$<COMPILE_LANGUAGE:CXX>:-O2>
++    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math -Xcompiler=-O2>
++)
++endif()
+diff --git a/linux-build.sh b/linux-build.sh
+new file mode 100755
+index 0000000..9d56a3a
+--- /dev/null
++++ b/linux-build.sh
+@@ -0,0 +1,14 @@
++#!/usr/bin/env bash
++# Builds cpm5 on a machine without a GPU: takes nvcc, cudart and cublas from NVIDIA's redist archives. usage: linux-build.sh "86;120" OUT
++set -euo pipefail; V=13.0.2; K=${CUDA_DIR:-/root/cuda130}; B=https://developer.download.nvidia.com/compute/cuda/redist
++if [ ! -x "$K/bin/nvcc" ]; then
++    mkdir -p "$K"; curl -fsS "$B/redistrib_$V.json" -o "$K/r.json"
++    for c in cuda_nvcc cuda_cccl cuda_cudart cuda_crt libnvvm cuda_profiler_api cuda_nvtx libnvptxcompiler cuda_cuobjdump cuda_nvprune libcublas; do
++        p=$(python3 -c "import json,sys; d=json.load(open('$K/r.json')).get('$c'); print(d['linux-x86_64']['relative_path'] if d else '')"); [ -n "$p" ] || continue
++        curl -fsS "$B/$p" | tar xJ --strip-components=1 -C "$K" --exclude='*.a.unused' --exclude='libcublas_static.a' --exclude='libcublasLt_static.a'
++    done
++    mkdir -p "$K/targets/x86_64-linux"; ln -sfn ../../lib "$K/targets/x86_64-linux/lib"; ln -sfn ../../include "$K/targets/x86_64-linux/include"   # where nvcc.profile looks
++fi
++export PATH=$K/bin:$PATH CUDACXX=$K/bin/nvcc
++cmake -S "$(dirname "$0")" -B "$2" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="$1" -DCUDAToolkit_ROOT="$K" -DCMAKE_EXE_LINKER_FLAGS='-static-libstdc++ -static-libgcc -Wl,-rpath,$ORIGIN'
++cmake --build "$2" -j4
+diff --git a/src/attention.cu b/src/attention.cu
+index acc438a..5d5b880 100644
+--- a/src/attention.cu
++++ b/src/attention.cu
+@@ -1,3 +1,7 @@
++#include <cfloat>
++#include <climits>
++#include <cstring>
++#include <cmath>
+ #include "attention.cuh"
+ #include <cmath>
+ #include <cfloat>
+@@ -14,40 +18,71 @@ bool KVCache::alloc(int n_layers_in, int n_kv_heads_in, int head_dim_in, int ctx
+     n_layers   = n_layers_in;
+     n_kv_heads = n_kv_heads_in;
+     head_dim   = head_dim_in;
+-    max_ctx    = ctx_len;
+-
+-    const int64_t total_vecs  = (int64_t)n_layers * n_kv_heads * max_ctx;
+-    const int64_t total_elems = total_vecs * head_dim;
+-
+-    size_t data_bytes  = 0;
+-    size_t scale_bytes = 0;
+-
+-    if (type == KVType::F16) {
+-        data_bytes  = (size_t)total_elems * sizeof(__half);
+-        scale_bytes = 0;
+-    } else if (type == KVType::FP8) {
+-        data_bytes  = (size_t)total_elems * sizeof(__nv_fp8_e4m3);
+-        scale_bytes = (size_t)total_vecs * sizeof(__half);
+-    } else if (type == KVType::Q8_0) {
+-        data_bytes  = (size_t)total_elems * sizeof(int8_t);
+-        scale_bytes = (size_t)total_vecs * (head_dim / 32) * sizeof(__half);
+-    }
+ 
+-    CUDA_CHECK(cudaMalloc(&k_data, data_bytes));
+-    CUDA_CHECK(cudaMalloc(&v_data, data_bytes));
++    const size_t vec = vec_bytes();
++    const size_t page = vmm::page_bytes();
++    if (!page) {
++        fprintf(stderr, "[%s] this driver has no virtual memory management\n", tag);
++        return false;
++    }
++    page_tokens = (int)(page / vec);
++    max_ctx     = (ctx_len + page_tokens - 1) / page_tokens * page_tokens;   // also the stride between heads
++
++    const int    ranges      = n_layers * n_kv_heads;
++    const size_t scale_bytes = type == KVType::F16 ? 0 : (size_t)ranges * max_ctx * scales_per_vec() * sizeof(__half);
++    if (!k_pages.reserve(max_ctx * vec, ranges) || !v_pages.reserve(max_ctx * vec, ranges)) {
++        fprintf(stderr, "[%s] cannot reserve addresses for %d tokens\n", tag, max_ctx);
++        return false;
++    }
++    k_data = k_pages.data();
++    v_data = v_pages.data();
+     if (scale_bytes > 0) {
+         CUDA_CHECK(cudaMalloc(&k_scale, scale_bytes));
+         CUDA_CHECK(cudaMalloc(&v_scale, scale_bytes));
+     }
+-    vram_bytes = 2 * (data_bytes + scale_bytes);
+-    printf("[%s] Allocated %s KV cache (%d layers, ctx=%d, %.2f MiB VRAM)\n",
+-           tag, kv_type_name(type), n_layers, max_ctx, (double)vram_bytes / (1024.0 * 1024.0));
++    vram_bytes = 2 * scale_bytes;
++    if (!back(1)) return false;
++    printf("[%s] %s KV cache: %d layers, up to %d tokens, %.2f MiB now, %.2f MiB when full\n", tag, kv_type_name(type), n_layers, max_ctx,
++           (double)vram_bytes / (1024.0 * 1024.0), (double)(2 * scale_bytes + row_bytes() * rows_for(max_ctx)) / (1024.0 * 1024.0));
+     return true;
+ }
+ 
++bool KVCache::back(int tokens) {
++    const int before = k_pages.pages(), rows = rows_for(tokens);
++    if (rows <= before) return true;
++    if (!k_pages.grow(rows) || !v_pages.grow(rows)) {
++        k_pages.shrink(before);
++        v_pages.shrink(before);
++        return false;
++    }
++    vram_bytes += (size_t)(rows - before) * row_bytes();
++    return true;
++}
++
++void KVCache::give_back(int tokens) {
++    const int before = k_pages.pages(), rows = rows_for(tokens);
++    if (rows >= before) return;
++    k_pages.shrink(rows);
++    v_pages.shrink(rows);
++    vram_bytes -= (size_t)(before - rows) * row_bytes();
++}
++
++void KVCache::zero(cudaStream_t stream) {
++    const size_t vec = vec_bytes();
++    for (int r = 0; r < n_layers * n_kv_heads; ++r) {
++        CUDA_CHECK(cudaMemsetAsync(static_cast<uint8_t*>(k_data) + r * max_ctx * vec, 0, backed() * vec, stream));
++        CUDA_CHECK(cudaMemsetAsync(static_cast<uint8_t*>(v_data) + r * max_ctx * vec, 0, backed() * vec, stream));
++    }
++    if (!k_scale) return;
++    const size_t scale_bytes = (size_t)n_layers * n_kv_heads * max_ctx * scales_per_vec() * sizeof(__half);
++    CUDA_CHECK(cudaMemsetAsync(k_scale, 0, scale_bytes, stream));
++    CUDA_CHECK(cudaMemsetAsync(v_scale, 0, scale_bytes, stream));
++}
++
+ void KVCache::free_all() {
+-    if (k_data)  { cudaFree(k_data);  k_data  = nullptr; }
+-    if (v_data)  { cudaFree(v_data);  v_data  = nullptr; }
++    k_pages.release();
++    v_pages.release();
++    k_data = v_data = nullptr;
+     if (k_scale) { cudaFree(k_scale); k_scale = nullptr; }
+     if (v_scale) { cudaFree(v_scale); v_scale = nullptr; }
+     vram_bytes = 0;
+@@ -136,6 +171,65 @@ __device__ __forceinline__ void cp_async_wait_zero() {
+     asm volatile("cp.async.wait_group 0;\n" ::);
+ }
+ 
++// Four bits lose the most where one value of a block is much larger than the rest, because the block's step follows it.
++// So Q4 keeps every block of 32 values rotated by an orthonormal Hadamard matrix, which spreads such a value over all 32.
++// K and Q are rotated alike, so their products stay the same; the attention output, a sum of rotated V, is rotated back
++// (the matrix is its own inverse).
++constexpr float HadamardNorm = 0.17677669529663687f;  // 1 / sqrt(32)
++
++// Value number `lane` of a block in every lane of a warp.
++__device__ __forceinline__ void hadamard_warp(float& x) {
++    const int lane = threadIdx.x & 31;
++    #pragma unroll
++    for (int bit = 1; bit < 32; bit <<= 1) {
++        const float y = __shfl_xor_sync(0xFFFFFFFFu, x, bit);
++        x = (lane & bit) ? y - x : x + y;
++    }
++    x *= HadamardNorm;
++}
++
++// The layout of the matrix units: four neighbouring lanes share a block, and each has the values
++// i * 8 + lane * 2 + {0, 1} of it, i = 0..3, in v[i * 2 + {0, 1}].
++__device__ __forceinline__ void hadamard_quad(float v[8], int tid4) {
++    #pragma unroll
++    for (int bit = 1; bit < 8; bit <<= 1) {
++        #pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            if (i & bit) continue;
++            const float a = v[i], b = v[i | bit];
++            v[i]       = a + b;
++            v[i | bit] = a - b;
++        }
++    }
++    #pragma unroll
++    for (int bit = 1; bit < 4; bit <<= 1) {
++        #pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            const float y = __shfl_xor_sync(0xFFFFFFFFu, v[i], bit);
++            v[i] = (tid4 & bit) ? y - v[i] : v[i] + y;
++        }
++    }
++    #pragma unroll
++    for (int i = 0; i < 8; ++i) v[i] *= HadamardNorm;
++}
++
++// o[dt][0..1] and o[dt][2..3] are the values dt * 8 + lane * 2 + {0, 1} of two heads.
++template <int N>
++__device__ __forceinline__ void hadamard_output(float (&o)[N][4], int tid4) {
++    #pragma unroll
++    for (int b = 0; b < N; b += 4) {
++        #pragma unroll
++        for (int head = 0; head < 4; head += 2) {
++            float v[8];
++            #pragma unroll
++            for (int i = 0; i < 8; ++i) v[i] = o[b + i / 2][head + (i & 1)];
++            hadamard_quad(v, tid4);
++            #pragma unroll
++            for (int i = 0; i < 8; ++i) o[b + i / 2][head + (i & 1)] = v[i];
++        }
++    }
++}
++
+ // Write one 128-dim vector by 64 threads into KV cache
+ template <KVType KVT>
+ __device__ __forceinline__ void store_kv_vec_64(
+@@ -180,6 +274,21 @@ __device__ __forceinline__ void store_kv_vec_64(
+         float id1 = (am1 > 0.0f) ? (127.0f / am1) : 0.0f;
+         out[tid64 + 64] = (int8_t)__float2int_rn(v1 * id1);
+         if (lane == 0) sc_out[warp + 2] = __float2half(d1);
++    } else if constexpr (KVT == KVType::Q4) {
++        const int warp = tid64 >> 5;
++        const int lane = tid64 & 31;
++        uint8_t* out = static_cast<uint8_t*>(dst_data) + vec_idx * 64;
++        #pragma unroll
++        for (int half = 0; half < 2; ++half) {
++            float x = half ? v1 : v0;
++            hadamard_warp(x);
++            // 16 levels, -15 to 15 in steps of 2 times the scale
++            const float sc = warp_max(fabsf(x)) / 15.0f;
++            const int   n  = sc > 0.0f ? max(0, min(15, __float2int_rn((x / sc + 15.0f) * 0.5f))) : 7;
++            const int   hi = __shfl_xor_sync(0xFFFFFFFFu, n, 1);
++            if (!(lane & 1)) out[(half * 64 + tid64) >> 1] = (uint8_t)(n | (hi << 4));
++            if (lane == 0) dst_scale[vec_idx * 4 + half * 2 + warp] = __float2half(sc);
++        }
+     }
+ }
+ 
+@@ -236,8 +345,11 @@ __global__ void rope_and_kv_write_kernel(
+     if (bid < 32) {
+         float* qh = Q + (int64_t)t * 4096 + bid * 128;
+         float x0 = qh[i], x1 = qh[i + 64];
+-        qh[i]      = x0 * c - x1 * s;
+-        qh[i + 64] = x0 * s + x1 * c;
++        float y0 = x0 * c - x1 * s;
++        float y1 = x0 * s + x1 * c;
++        if constexpr (KVT == KVType::Q4) { hadamard_warp(y0); hadamard_warp(y1); }
++        qh[i]      = y0;
++        qh[i + 64] = y1;
+     } else if (bid < 34) {
+         const int kvh = bid - 32;
+         float* kh = K + (int64_t)t * 256 + kvh * 128;
+@@ -353,6 +465,33 @@ __device__ __forceinline__ void load_kv_tile_32_fast(
+                 *dst1 = *reinterpret_cast<const uint4*>(&h2[4]);
+             }
+         }
++    } else if constexpr (KVT == KVType::Q4) {
++        // As Q8_0, with 16 values in 8 bytes.
++        const int sub_tok = tid >> 3;
++        const int d0      = (tid & 7) * 16;
++        #pragma unroll
++        for (int pass = 0; pass < 2; ++pass) {
++            const int tok = pass * 16 + sub_tok;
++            const int t   = t_start + tok;
++            uint4* dst0 = reinterpret_cast<uint4*>(&s_buf[tok][d0]);
++            uint4* dst1 = reinterpret_cast<uint4*>(&s_buf[tok][d0 + 8]);
++            if (t >= t_end) {
++                *dst0 = make_uint4(0, 0, 0, 0);
++                *dst1 = make_uint4(0, 0, 0, 0);
++            } else {
++                const int64_t vec_idx = head_vec_base + t;
++                const uint2 raw = __ldg(reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(data_base) + vec_idx * 64 + (d0 >> 1)));
++                const __half2 sc2 = __half2half2(__ldg(&scale_base[vec_idx * 4 + (d0 >> 5)]));
++                __half2 h2[8];
++                #pragma unroll
++                for (int k = 0; k < 8; ++k) {
++                    const uint32_t b = (k < 4 ? raw.x : raw.y) >> ((k & 3) * 8);
++                    h2[k] = __hmul2(__halves2half2(__int2half_rn(2 * (int)(b & 15) - 15), __int2half_rn(2 * (int)((b >> 4) & 15) - 15)), sc2);
++                }
++                *dst0 = *reinterpret_cast<const uint4*>(&h2[0]);
++                *dst1 = *reinterpret_cast<const uint4*>(&h2[4]);
++            }
++        }
+     }
+ }
+ 
+@@ -434,12 +573,17 @@ flash_decode_mma_kernel(
+     const float* qr1   = Q_grp + (gid + 8) * 128;
+     uint32_t q_reg[8][4];
+     #pragma unroll
+-    for (int ks = 0; ks < 8; ++ks) {
+-        int k0 = ks * 16 + tid4 * 2;
+-        q_reg[ks][0] = pack_h2(__floats2half2_rn(qr0[k0]     * scale, qr0[k0 + 1] * scale));
+-        q_reg[ks][1] = pack_h2(__floats2half2_rn(qr1[k0]     * scale, qr1[k0 + 1] * scale));
+-        q_reg[ks][2] = pack_h2(__floats2half2_rn(qr0[k0 + 8] * scale, qr0[k0 + 9] * scale));
+-        q_reg[ks][3] = pack_h2(__floats2half2_rn(qr1[k0 + 8] * scale, qr1[k0 + 9] * scale));
++    for (int ks2 = 0; ks2 < 4; ++ks2) {   // a block of 32 values: the two 16-wide operands ks2 * 2 and ks2 * 2 + 1
++        #pragma unroll
++        for (int head = 0; head < 2; ++head) {
++            const float* qr = head ? qr1 : qr0;
++            float v[8];
++            #pragma unroll
++            for (int i = 0; i < 8; ++i) v[i] = qr[ks2 * 32 + (i >> 1) * 8 + tid4 * 2 + (i & 1)];
++            if constexpr (KVT == KVType::Q4) hadamard_quad(v, tid4);
++            #pragma unroll
++            for (int j = 0; j < 4; ++j) q_reg[ks2 * 2 + (j >> 1)][(j & 1) * 2 + head] = pack_h2(__floats2half2_rn(v[j * 2] * scale, v[j * 2 + 1] * scale));
++        }
+     }
+ 
+     float o[4][4];
+@@ -607,6 +751,7 @@ flash_decode_mma_kernel(
+             part_ml[split * 32 + qh1] = make_float2(m_r1, l_r1);
+         }
+     } else {
++        if constexpr (KVT == KVType::Q4) hadamard_output(o, tid4);
+         float* sO = reinterpret_cast<float*>(sKV); // 16 * 128 * 4 = 8,192 B (fits inside 8,704 B sKV!)
+         const float inv_l0 = (l_r0 > 0.0f) ? (1.0f / l_r0) : 0.0f;
+         const float inv_l1 = (l_r1 > 0.0f) ? (1.0f / l_r1) : 0.0f;
+@@ -646,6 +791,7 @@ flash_decode_mma_kernel(
+ // ============================================================================
+ // 3. Fused Split-K Reduction + Attention Gating + ActQ8 Quantization (num_splits > 1)
+ // ============================================================================
++template <KVType KVT>
+ __global__ void flash_decode_reduce_gate_q8_kernel(
+     const float*  __restrict__ part_O,
+     const float2* __restrict__ part_ml,
+@@ -675,7 +821,9 @@ __global__ void flash_decode_reduce_gate_q8_kernel(
+     }
+ 
+     const int idx = qh * 128 + d;
+-    const float val = ((l_sum > 0.0f) ? (acc / l_sum) : 0.0f) * sigmoid_f(Gate[idx]);
++    float val = (l_sum > 0.0f) ? (acc / l_sum) : 0.0f;
++    if constexpr (KVT == KVType::Q4) hadamard_warp(val);
++    val *= sigmoid_f(Gate[idx]);
+ 
+     float amax = warp_max(fabsf(val));
+     float sc   = amax / 127.0f;
+@@ -947,6 +1095,7 @@ flash_prefill_mma_gated_kernel(
+         }
+     }
+ 
++    if constexpr (KVT == KVType::Q4) hadamard_output(o, tid4);
+     if (valid_q) {
+         const float inv_l0 = (l_r0 > 0.0f) ? (1.0f / l_r0) : 0.0f;
+         const float inv_l1 = (l_r1 > 0.0f) ? (1.0f / l_r1) : 0.0f;
+@@ -1014,8 +1163,11 @@ __global__ void qknorm_rope_kv_write_kernel(
+         const float freq = 1.0f / powf(rope_theta, (float)(2 * i) / 128.0f);
+         float s, c;
+         __sincosf((float)pos * freq, &s, &c);
+-        qh[i]      = x0 * c - x1 * s;
+-        qh[i + 64] = x0 * s + x1 * c;
++        float y0 = x0 * c - x1 * s;
++        float y1 = x0 * s + x1 * c;
++        if constexpr (KVT == KVType::Q4) { hadamard_warp(y0); hadamard_warp(y1); }
++        qh[i]      = y0;
++        qh[i + 64] = y1;
+     } else if (eff_bid < 34) {
+         const int kvh = eff_bid - 32;
+         float* kh = K + (int64_t)t * 256 + kvh * 128;
+@@ -1301,6 +1453,7 @@ flash_verify_splitk_kernel(
+             part_ml[base_ml + qh1] = make_float2(m_r1, l_r1);
+         }
+     } else {
++        if constexpr (KVT == KVType::Q4) hadamard_output(o, tid4);
+         const float inv_l0 = (l_r0 > 0.0f) ? (1.0f / l_r0) : 0.0f;
+         const float inv_l1 = (l_r1 > 0.0f) ? (1.0f / l_r1) : 0.0f;
+         float* op0 = out_direct + (int64_t)qt * 4096 + qh0 * 128;
+@@ -1329,6 +1482,7 @@ flash_verify_splitk_kernel(
+     }
+ }
+ 
++template <KVType KVT>
+ __global__ void flash_verify_reduce_kernel(
+     const float*  __restrict__ part_O,
+     const float2* __restrict__ part_ml,
+@@ -1359,6 +1513,7 @@ __global__ void flash_verify_reduce_kernel(
+ 
+     const int64_t out_idx = (int64_t)qt * 4096 + qh * 128 + d;
+     float val = (l_sum > 0.0f) ? (acc / l_sum) : 0.0f;
++    if constexpr (KVT == KVType::Q4) hadamard_warp(val);
+     if (Gate != nullptr) val *= sigmoid_f(Gate[out_idx]);
+     out[out_idx] = val;
+ }
+@@ -1381,6 +1536,10 @@ void launch_kv_write_only_dev(
+             kv_write_only_kernel<KVType::Q8_0><<<4, 64, 0, stream>>>(
+                 K_rot, V, kv.k_data, kv.v_data, kv.k_scale, kv.v_scale, layer, kv.max_ctx, d_pos);
+             break;
++        case KVType::Q4:
++            kv_write_only_kernel<KVType::Q4><<<4, 64, 0, stream>>>(
++                K_rot, V, kv.k_data, kv.v_data, kv.k_scale, kv.v_scale, layer, kv.max_ctx, d_pos);
++            break;
+     }
+ }
+ 
+@@ -1402,6 +1561,10 @@ void launch_rope_and_kv_write_batch(
+             rope_and_kv_write_kernel<KVType::Q8_0><<<grid, 64, 0, stream>>>(
+                 Q, K, V, kv.k_data, kv.v_data, kv.k_scale, kv.v_scale, layer, kv.max_ctx, start_pos, d_start_pos, rope_theta);
+             break;
++        case KVType::Q4:
++            rope_and_kv_write_kernel<KVType::Q4><<<grid, 64, 0, stream>>>(
++                Q, K, V, kv.k_data, kv.v_data, kv.k_scale, kv.v_scale, layer, kv.max_ctx, start_pos, d_start_pos, rope_theta);
++            break;
+     }
+ }
+ 
+@@ -1424,6 +1587,10 @@ void launch_flash_decode_gated_q8(
+                 flash_decode_mma_kernel<KVType::Q8_0, true><<<2, 128, 0, stream>>>(
+                     Q, Gate, kv.k_data, kv.v_data, kv.k_scale, kv.v_scale, layer, kv.max_ctx, d_pos, nullptr, nullptr, out_act_q8, 1);
+                 break;
++            case KVType::Q4:
++                flash_decode_mma_kernel<KVType::Q4, true><<<2, 128, 0, stream>>>(
++                    Q, Gate, kv.k_data, kv.v_data, kv.k_scale, kv.v_scale, layer, kv.max_ctx, d_pos, nullptr, nullptr, out_act_q8, 1);
++                break;
+         }
+         return;
+     }
+@@ -1441,8 +1608,13 @@ void launch_flash_decode_gated_q8(
+             flash_decode_mma_kernel<KVType::Q8_0, false><<<grid, 128, 0, stream>>>(
+                 Q, nullptr, kv.k_data, kv.v_data, kv.k_scale, kv.v_scale, layer, kv.max_ctx, d_pos, part_O, part_ml, nullptr, num_splits);
+             break;
++        case KVType::Q4:
++            flash_decode_mma_kernel<KVType::Q4, false><<<grid, 128, 0, stream>>>(
++                Q, nullptr, kv.k_data, kv.v_data, kv.k_scale, kv.v_scale, layer, kv.max_ctx, d_pos, part_O, part_ml, nullptr, num_splits);
++            break;
+     }
+-    flash_decode_reduce_gate_q8_kernel<<<32, 128, 0, stream>>>(part_O, part_ml, Gate, out_act_q8, num_splits);
++    if (kv.type == KVType::Q4) flash_decode_reduce_gate_q8_kernel<KVType::Q4><<<32, 128, 0, stream>>>(part_O, part_ml, Gate, out_act_q8, num_splits);
++    else flash_decode_reduce_gate_q8_kernel<KVType::F16><<<32, 128, 0, stream>>>(part_O, part_ml, Gate, out_act_q8, num_splits);
+ }
+ 
+ void launch_flash_prefill_gated(
+@@ -1457,6 +1629,8 @@ void launch_flash_prefill_gated(
+                              cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+         cudaFuncSetAttribute(flash_prefill_mma_gated_kernel<KVType::Q8_0>,
+                              cudaFuncAttributePreferredSharedMemoryCarveout, 100);
++        cudaFuncSetAttribute(flash_prefill_mma_gated_kernel<KVType::Q4>,
++                             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+         s_carveout_set = true;
+     }
+     dim3 grid((n_tokens + 3) / 4, 2);
+@@ -1473,6 +1647,10 @@ void launch_flash_prefill_gated(
+             flash_prefill_mma_gated_kernel<KVType::Q8_0><<<grid, 128, 0, stream>>>(
+                 Q, Gate, kv.k_data, kv.v_data, kv.k_scale, kv.v_scale, layer, kv.max_ctx, start_pos, n_tokens, out_gated);
+             break;
++        case KVType::Q4:
++            flash_prefill_mma_gated_kernel<KVType::Q4><<<grid, 128, 0, stream>>>(
++                Q, Gate, kv.k_data, kv.v_data, kv.k_scale, kv.v_scale, layer, kv.max_ctx, start_pos, n_tokens, out_gated);
++            break;
+     }
+ }
+ 
+@@ -1498,6 +1676,11 @@ void launch_qknorm_rope_kv_write_batch(
+                 Q, K, V, q_norm_w, k_norm_w, rms_eps, kv.k_data, kv.v_data, kv.k_scale, kv.v_scale,
+                 layer, kv.max_ctx, start_pos, d_start_pos, rope_theta);
+             break;
++        case KVType::Q4:
++            qknorm_rope_kv_write_kernel<KVType::Q4><<<grid, 64, 0, stream>>>(
++                Q, K, V, q_norm_w, k_norm_w, rms_eps, kv.k_data, kv.v_data, kv.k_scale, kv.v_scale,
++                layer, kv.max_ctx, start_pos, d_start_pos, rope_theta);
++            break;
+     }
+ }
+ 
+@@ -1530,7 +1713,7 @@ static void dispatch_flash_verify(
+             layer, kv.max_ctx, start_pos, d_start_pos, n_tokens, part_O, part_ml, nullptr, num_splits);
+     }
+     dim3 rgrid(32, n_tokens);
+-    flash_verify_reduce_kernel<<<rgrid, 128, 0, stream>>>(part_O, part_ml, Gate, out, n_tokens, num_splits);
++    flash_verify_reduce_kernel<KVT><<<rgrid, 128, 0, stream>>>(part_O, part_ml, Gate, out, n_tokens, num_splits);
+ }
+ 
+ void launch_flash_verify_splitk(
+@@ -1543,12 +1726,14 @@ void launch_flash_verify_splitk(
+             case KVType::F16:  dispatch_flash_verify<KVType::F16,  true>(Q, Gate, kv, layer, start_pos, d_start_pos, n_tokens, part_O, part_ml, out, num_splits, stream); break;
+             case KVType::FP8:  dispatch_flash_verify<KVType::FP8,  true>(Q, Gate, kv, layer, start_pos, d_start_pos, n_tokens, part_O, part_ml, out, num_splits, stream); break;
+             case KVType::Q8_0: dispatch_flash_verify<KVType::Q8_0, true>(Q, Gate, kv, layer, start_pos, d_start_pos, n_tokens, part_O, part_ml, out, num_splits, stream); break;
++            case KVType::Q4  : dispatch_flash_verify<KVType::Q4  , true>(Q, Gate, kv, layer, start_pos, d_start_pos, n_tokens, part_O, part_ml, out, num_splits, stream); break;
+         }
+     } else {
+         switch (kv.type) {
+             case KVType::F16:  dispatch_flash_verify<KVType::F16,  false>(Q, Gate, kv, layer, start_pos, d_start_pos, n_tokens, part_O, part_ml, out, num_splits, stream); break;
+             case KVType::FP8:  dispatch_flash_verify<KVType::FP8,  false>(Q, Gate, kv, layer, start_pos, d_start_pos, n_tokens, part_O, part_ml, out, num_splits, stream); break;
+             case KVType::Q8_0: dispatch_flash_verify<KVType::Q8_0, false>(Q, Gate, kv, layer, start_pos, d_start_pos, n_tokens, part_O, part_ml, out, num_splits, stream); break;
++            case KVType::Q4  : dispatch_flash_verify<KVType::Q4  , false>(Q, Gate, kv, layer, start_pos, d_start_pos, n_tokens, part_O, part_ml, out, num_splits, stream); break;
+         }
+     }
+ }
+diff --git a/src/attention.cuh b/src/attention.cuh
+index 08821c3..f88240e 100644
+--- a/src/attention.cuh
++++ b/src/attention.cuh
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "common.h"
++#include "elastic.h"
+ 
+ namespace cpm5 {
+ 
+@@ -17,6 +18,18 @@ struct KVCache {
+     __half* k_scale = nullptr;
+     __half* v_scale = nullptr;
+ 
++    // Keys and values get their memory as the conversation grows; a row is one page of every layer and head.
++    ElasticRanges k_pages, v_pages;
++    int     page_tokens = 0;
++    size_t  vec_bytes() const { return (size_t)head_dim * (type == KVType::F16 ? 4 : type == KVType::Q4 ? 1 : 2) / 2; }
++    int     scales_per_vec() const { return type == KVType::Q8_0 || type == KVType::Q4 ? head_dim / 32 : 1; }
++    int     backed() const { return k_pages.pages() * page_tokens; }
++    int     rows_for(int tokens) const { return (tokens + page_tokens - 1) / page_tokens; }
++    size_t  row_bytes() const { return k_pages.row_bytes() + v_pages.row_bytes(); }
++    bool    back(int tokens);
++    void    give_back(int tokens);
++    void    zero(cudaStream_t stream);
++
+     size_t  vram_bytes = 0;
+ 
+     bool alloc(const ModelConfig& cfg, int ctx_len, KVType kv_type);
+diff --git a/src/common.h b/src/common.h
+index 10f79b8..83caccd 100644
+--- a/src/common.h
++++ b/src/common.h
+@@ -48,6 +48,7 @@ enum class KVType : uint8_t {
+     F16  = 0,   // 28 KiB/tok (exact)
+     FP8  = 1,   // 14 KiB/tok (E4M3 + per-token-head f16 scale -> ~14.2 KiB/tok)
+     Q8_0 = 2,   // 14.875 KiB/tok (INT8 per-32 + f16 scale)
++    Q4   = 3,   // 7.875 KiB/tok (4 bits per value, rotated blocks of 32 + f16 scale)
+ };
+ 
+ inline const char* kv_type_name(KVType t) {
+@@ -55,6 +56,7 @@ inline const char* kv_type_name(KVType t) {
+         case KVType::F16:  return "f16";
+         case KVType::FP8:  return "fp8";
+         case KVType::Q8_0: return "q8_0";
++        case KVType::Q4:   return "q4";
+     }
+     return "unknown";
+ }
+diff --git a/src/dspark.cu b/src/dspark.cu
+index 7ae186d..029228c 100644
+--- a/src/dspark.cu
++++ b/src/dspark.cu
+@@ -1,4 +1,8 @@
+ #include "dspark.h"
++#include <cfloat>
++#include <climits>
++#include <cstring>
++#include <cmath>
+ #include "engine.h"
+ #include "kernels.cuh"
+ #include <algorithm>
+@@ -546,6 +550,8 @@ void DSparkDrafter::destroy() {
+     }
+     for (void* p : allocs_) cudaFree(p);
+     allocs_.clear();
++    for (void* p : host_allocs_) cudaFreeHost(p);
++    host_allocs_.clear();
+     weights_vram_ = 0;
+     kv_.free_all();
+     if (scratch_slab_)      { cudaFree(scratch_slab_);          scratch_slab_ = nullptr; }
+@@ -590,22 +596,29 @@ float* DSparkDrafter::upload_f32(const GGUFTensorInfo& ti) {
+     return dst;
+ }
+ 
+-__nv_bfloat16* DSparkDrafter::upload_bf16(const GGUFTensorInfo& ti) {
++__nv_bfloat16* DSparkDrafter::upload_bf16(const GGUFTensorInfo& ti, bool lookup) {
+     int64_t n = 1;
+     for (uint32_t d = 0; d < ti.n_dims; ++d) n *= (int64_t)ti.ne[d];
+-    __nv_bfloat16* dst = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)n * sizeof(__nv_bfloat16)));
++    void* p = nullptr;
++    if (lookup) {
++        CUDA_CHECK(cudaHostAlloc(&p, (size_t)n * sizeof(__nv_bfloat16), cudaHostAllocWriteCombined));
++        host_allocs_.push_back(p);
++    } else {
++        p = gpu_alloc((size_t)n * sizeof(__nv_bfloat16));
++    }
++    __nv_bfloat16* dst = static_cast<__nv_bfloat16*>(p);
+     if (ti.type == GGML_TYPE_BF16) {
+-        CUDA_CHECK(cudaMemcpy(dst, ti.data, (size_t)n * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
++        CUDA_CHECK(cudaMemcpy(dst, ti.data, (size_t)n * sizeof(__nv_bfloat16), cudaMemcpyDefault));
+     } else if (ti.type == GGML_TYPE_F16) {
+         std::vector<__nv_bfloat16> tmp((size_t)n);
+         const __half* src = static_cast<const __half*>(ti.data);
+         for (int64_t i = 0; i < n; ++i) tmp[i] = __float2bfloat16(__half2float(src[i]));
+-        CUDA_CHECK(cudaMemcpy(dst, tmp.data(), (size_t)n * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
++        CUDA_CHECK(cudaMemcpy(dst, tmp.data(), (size_t)n * sizeof(__nv_bfloat16), cudaMemcpyDefault));
+     } else if (ti.type == GGML_TYPE_F32) {
+         std::vector<__nv_bfloat16> tmp((size_t)n);
+         const float* src = static_cast<const float*>(ti.data);
+         for (int64_t i = 0; i < n; ++i) tmp[i] = __float2bfloat16(src[i]);
+-        CUDA_CHECK(cudaMemcpy(dst, tmp.data(), (size_t)n * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
++        CUDA_CHECK(cudaMemcpy(dst, tmp.data(), (size_t)n * sizeof(__nv_bfloat16), cudaMemcpyDefault));
+     } else {
+         fprintf(stderr, "[dspark] Unsupported BF16 tensor type %u for %s\n", ti.type, ti.name.c_str());
+         std::exit(1);
+@@ -649,7 +662,7 @@ bool DSparkDrafter::init(
+ 
+     const auto& mw1 = gguf.require_tensor("markov_w1.weight");
+     markov_rank_ = (int)mw1.ne[0];
+-    markov_w1_   = upload_bf16(mw1);
++    markov_w1_   = upload_bf16(mw1, /*lookup=*/true);   // one row per draft token: RAM is fast enough
+     markov_w2_   = upload_bf16(gguf.require_tensor("markov_w2.weight"));
+ 
+     if (const auto* cp = gguf.find_tensor("conf_proj.weight")) {
+diff --git a/src/dspark.h b/src/dspark.h
+index 6bc8b08..637d18f 100644
+--- a/src/dspark.h
++++ b/src/dspark.h
+@@ -78,6 +78,7 @@ public:
+     int  block_size() const { return block_size_; }
+     int  n_taps() const { return (int)target_layers_.size(); }
+     const std::vector<int32_t>& target_layers() const { return target_layers_; }
++    KVCache& kv() { return kv_; }
+     size_t total_vram_bytes() const { return weights_vram_ + kv_.vram_bytes + scratch_bytes_; }
+ 
+ private:
+@@ -105,7 +106,7 @@ private:
+     int                 sm_count_     = 0;
+ 
+     // Weights
+-    std::vector<void*> allocs_;
++    std::vector<void*> allocs_, host_allocs_;
+     size_t weights_vram_ = 0;
+ 
+     __nv_bfloat16* fc_w_        = nullptr; // [2048, n_taps*2048]
+@@ -160,7 +161,7 @@ private:
+ 
+     void* gpu_alloc(size_t bytes);
+     float* upload_f32(const GGUFTensorInfo& ti);
+-    __nv_bfloat16* upload_bf16(const GGUFTensorInfo& ti);
++    __nv_bfloat16* upload_bf16(const GGUFTensorInfo& ti, bool lookup = false);
+     void cublas_gemm_bf16_f32(int N, int M, int K, const __nv_bfloat16* W, const __nv_bfloat16* A, float* C, float beta);
+     int choose_splits(int seq_len) const;
+     void enqueue_draft_fwd(int B, int splits, cudaStream_t s);
+diff --git a/src/elastic.cu b/src/elastic.cu
+new file mode 100644
+index 0000000..c1e330a
+--- /dev/null
++++ b/src/elastic.cu
+@@ -0,0 +1,105 @@
++#include "elastic.h"
++
++#include <algorithm>
++
++namespace cpm5 {
++
++void* ExpertMemory::put(const std::vector<uint8_t>& data, const std::vector<double>& heat, size_t keep_free) {
++    if (data.empty()) return nullptr;
++    const size_t page = vmm::page_bytes(), n = (data.size() + page - 1) / page;
++    if (!page) throw std::runtime_error("this driver has no virtual memory management");
++    Range range{0, n * page};
++    if (vmm::driver().reserve(&range.base, range.bytes, 0, 0, 0) != CUDA_SUCCESS) throw std::runtime_error("cannot reserve addresses for the experts");
++    ranges_.push_back(range);
++    const double expert = (double)data.size() / heat.size();
++    for (size_t i = 0; i < n; ++i) {
++        const double from = (double)(i * page), to = std::min((double)data.size(), from + page);
++        Piece p{};
++        for (size_t e = (size_t)(from / expert); e < heat.size() && e * expert < to; ++e)
++            p.heat += heat[e] * (std::min(to, (e + 1) * expert) - std::max(from, e * expert)) / page;
++        const CUdeviceptr at = range.base + i * page;
++        p.on_card = free_vram() >= page + keep_free && vmm::map(p.page, at, true);
++        if (!p.on_card && !vmm::map(p.page, at, false)) throw std::runtime_error("no RAM left for the experts");
++        on_card_ += p.on_card;
++        CUDA_CHECK(cudaMemcpy(reinterpret_cast<void*>(at), data.data() + i * page, (size_t)(to - from), cudaMemcpyDefault));
++        pages_.push_back(p);
++    }
++    return reinterpret_cast<void*>(range.base);
++}
++
++bool ExpertMemory::move(Piece& p, bool on_card) {
++    const size_t page = vmm::page_bytes();
++    if (!spare_ && vmm::driver().reserve(&spare_, page, 0, 0, 0) != CUDA_SUCCESS) return false;
++    vmm::Page fresh;
++    if (!vmm::map(fresh, spare_, on_card)) return false;
++    CUDA_CHECK(cudaMemcpy(reinterpret_cast<void*>(spare_), reinterpret_cast<void*>(p.page.at), page, cudaMemcpyDefault));
++    // The new page keeps its memory while it changes its address.
++    const vmm::Driver& d = vmm::driver();
++    const CUmemAccessDesc access{vmm::card(), CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
++    const CUdeviceptr at = p.page.at;
++    d.unmap(spare_, page);
++    vmm::unmap(p.page);
++    if (d.map(at, page, 0, fresh.handle, 0) != CUDA_SUCCESS || d.access(at, page, &access, 1) != CUDA_SUCCESS) {
++        fprintf(stderr, "[experts] cannot map a page again\n");
++        std::exit(1);
++    }
++    p.page = {at, fresh.handle};
++    on_card_ += on_card ? 1 : -1;
++    p.on_card = on_card;
++    return true;
++}
++
++size_t ExpertMemory::coldest_on_card() const {
++    size_t i = pages_.size();
++    while (i > 0 && !pages_[i - 1].on_card) --i;
++    return i;   // one past it, 0 when there is none
++}
++
++size_t ExpertMemory::hottest_in_ram() const {
++    size_t i = 0;
++    while (i < pages_.size() && pages_[i].on_card) ++i;
++    return i;
++}
++
++void ExpertMemory::settle() {
++    std::sort(pages_.begin(), pages_.end(), [](const Piece& a, const Piece& b) { return a.heat > b.heat; });
++    for (;;) {
++        const size_t cold = coldest_on_card(), hot = hottest_in_ram();
++        if (!cold || hot >= cold - 1) return;
++        if (!move(pages_[cold - 1], false) || !move(pages_[hot], true)) return;
++    }
++}
++
++bool ExpertMemory::to_ram(size_t bytes) {
++    const size_t page = vmm::page_bytes();
++    for (size_t done = 0; done < bytes; done += page) {
++        const size_t i = coldest_on_card();
++        if (!i || !move(pages_[i - 1], false)) return false;
++    }
++    return true;
++}
++
++void ExpertMemory::to_card(size_t keep_free) {
++    for (;;) {
++        const size_t i = hottest_in_ram();
++        if (i == pages_.size() || free_vram() < vmm::page_bytes() + keep_free || !move(pages_[i], true)) return;
++    }
++}
++
++double ExpertMemory::ram_share() const {
++    double all = 0, ram = 0;
++    for (const Piece& p : pages_) { all += p.heat; if (!p.on_card) ram += p.heat; }
++    return all > 0 ? ram / all : 0;
++}
++
++void ExpertMemory::release() {
++    for (Piece& p : pages_) vmm::unmap(p.page);
++    pages_.clear();
++    for (const Range& r : ranges_) vmm::driver().unreserve(r.base, r.bytes);
++    ranges_.clear();
++    if (spare_) vmm::driver().unreserve(spare_, vmm::page_bytes());
++    spare_ = 0;
++    on_card_ = 0;
++}
++
++} // namespace cpm5
+diff --git a/src/elastic.h b/src/elastic.h
+new file mode 100644
+index 0000000..e96ec55
+--- /dev/null
++++ b/src/elastic.h
+@@ -0,0 +1,205 @@
++#pragma once
++
++#include "common.h"
++#include <cuda.h>
++#include <algorithm>
++#include <type_traits>
++#include <vector>
++
++namespace cpm5 {
++
++// The driver's virtual memory: an address range is reserved once and gets its memory page by page, on the card or in
++// pinned RAM that kernels read over PCIe. Pages can be exchanged under a fixed address, so kernels and CUDA graphs
++// keep their pointers. Reached through the runtime: the program needs no link against the driver's library.
++namespace vmm {
++
++struct Page {
++    CUdeviceptr at = 0;
++    CUmemGenericAllocationHandle handle = 0;
++};
++
++struct Driver {
++    CUresult (CUDAAPI* granularity)(size_t*, const CUmemAllocationProp*, CUmemAllocationGranularity_flags);
++    CUresult (CUDAAPI* reserve)(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long);
++    CUresult (CUDAAPI* unreserve)(CUdeviceptr, size_t);
++    CUresult (CUDAAPI* create)(CUmemGenericAllocationHandle*, size_t, const CUmemAllocationProp*, unsigned long long);
++    CUresult (CUDAAPI* release)(CUmemGenericAllocationHandle);
++    CUresult (CUDAAPI* map)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long);
++    CUresult (CUDAAPI* unmap)(CUdeviceptr, size_t);
++    CUresult (CUDAAPI* access)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t);
++    bool ok = false;
++};
++
++inline const Driver& driver() {
++    static const Driver d = [] {
++        Driver x{};
++        auto get = [](const char* name, auto& f) {
++            cudaDriverEntryPointQueryResult found{};
++            void* p = nullptr;
++            const bool ok = cudaGetDriverEntryPointByVersion(name, &p, 12000, cudaEnableDefault, &found) == cudaSuccess &&
++                            found == cudaDriverEntryPointSuccess && p;
++            f = reinterpret_cast<std::remove_reference_t<decltype(f)>>(p);
++            return ok;
++        };
++        x.ok = get("cuMemGetAllocationGranularity", x.granularity) && get("cuMemAddressReserve", x.reserve) &&
++               get("cuMemAddressFree", x.unreserve) && get("cuMemCreate", x.create) && get("cuMemRelease", x.release) &&
++               get("cuMemMap", x.map) && get("cuMemUnmap", x.unmap) && get("cuMemSetAccess", x.access);
++        return x;
++    }();
++    return d;
++}
++
++inline CUmemLocation card() {
++    int dev = 0;
++    cudaGetDevice(&dev);
++    CUmemLocation l{};
++    l.type = CU_MEM_LOCATION_TYPE_DEVICE;
++    l.id = dev;
++    return l;
++}
++
++inline CUmemAllocationProp prop(bool on_card) {
++    CUmemAllocationProp p{};
++    p.type = CU_MEM_ALLOCATION_TYPE_PINNED;
++    p.location = card();
++    if (!on_card) {
++        p.location.type = CU_MEM_LOCATION_TYPE_HOST;
++        p.location.id = 0;
++    }
++    return p;
++}
++
++// 0 when the driver cannot do this.
++inline size_t page_bytes() {
++    static const size_t bytes = [] {
++        size_t card = 0, ram = 0;
++        const CUmemAllocationProp a = prop(true), b = prop(false);
++        const Driver& d = driver();
++        if (!d.ok || d.granularity(&card, &a, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS) return size_t(0);
++        if (d.granularity(&ram, &b, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS) ram = card;
++        return std::max(card, ram);
++    }();
++    return bytes;
++}
++
++inline void unmap(Page& p) {
++    if (!p.handle) return;
++    driver().unmap(p.at, page_bytes());
++    driver().release(p.handle);
++    p = {};
++}
++
++// False when that memory is full; nothing is left behind then.
++inline bool map(Page& p, CUdeviceptr at, bool on_card) {
++    const Driver& d = driver();
++    const CUmemAllocationProp a = prop(on_card);
++    const CUmemAccessDesc access{card(), CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
++    if (d.create(&p.handle, page_bytes(), &a, 0) != CUDA_SUCCESS) { p = {}; return false; }
++    if (d.map(at, page_bytes(), 0, p.handle, 0) != CUDA_SUCCESS) { d.release(p.handle); p = {}; return false; }
++    p.at = at;
++    if (d.access(at, page_bytes(), &access, 1) != CUDA_SUCCESS) { unmap(p); return false; }
++    return true;
++}
++
++}  // namespace vmm
++
++// Equal address ranges, one after another, that get card memory from their start on, a page of every range at a time.
++class ElasticRanges {
++public:
++    ElasticRanges() = default;
++    ElasticRanges(const ElasticRanges&) = delete;
++    ElasticRanges& operator=(const ElasticRanges&) = delete;
++    ~ElasticRanges() { release(); }
++
++    // span: bytes of one range, a multiple of the page.
++    bool reserve(size_t span, int ranges) {
++        const size_t page = vmm::page_bytes();
++        if (!page || span % page) return false;
++        span_ = span;
++        ranges_ = ranges;
++        return vmm::driver().reserve(&base_, span * ranges, 0, 0, 0) == CUDA_SUCCESS;
++    }
++
++    void*  data()  const { return reinterpret_cast<void*>(base_); }
++    int    pages() const { return ranges_ ? (int)(pages_.size() / ranges_) : 0; }
++    size_t row_bytes() const { return vmm::page_bytes() * ranges_; }   // what one more page of every range takes
++
++    // False when the card has no memory left; what was backed before stays.
++    bool grow(int pages) {
++        const size_t before = pages_.size();
++        for (int row = this->pages(); row < pages; ++row) {
++            for (int r = 0; r < ranges_; ++r) {
++                vmm::Page p;
++                if (!vmm::map(p, base_ + r * span_ + row * vmm::page_bytes(), true)) { drop(before); return false; }
++                pages_.push_back(p);
++            }
++        }
++        return true;
++    }
++
++    // Nothing on the card may still use the pages given back.
++    void shrink(int pages) { if (pages < this->pages()) drop((size_t)pages * ranges_); }
++
++    void release() {
++        if (!base_) return;
++        drop(0);
++        vmm::driver().unreserve(base_, span_ * ranges_);
++        base_ = 0;
++    }
++
++private:
++    void drop(size_t from) {
++        for (size_t i = from; i < pages_.size(); ++i) vmm::unmap(pages_[i]);
++        pages_.resize(from);
++    }
++
++    CUdeviceptr base_ = 0;
++    size_t span_ = 0;
++    int ranges_ = 0;
++    std::vector<vmm::Page> pages_;
++};
++
++// Memory of the experts. A page lies on the card or in RAM, and the pages that are read the most get the card.
++class ExpertMemory {
++public:
++    ExpertMemory() = default;
++    ExpertMemory(const ExpertMemory&) = delete;
++    ExpertMemory& operator=(const ExpertMemory&) = delete;
++    ~ExpertMemory() { release(); }
++
++    // A copy of data, split into heat.size() equal experts of which number e is used heat[e] times. Pages go to the
++    // card while it keeps keep_free bytes free.
++    void* put(const std::vector<uint8_t>& data, const std::vector<double>& heat, size_t keep_free);
++
++    // Bytes for something else: the coldest pages move to RAM. False when RAM has no room or no page is left.
++    // to_card: the hottest pages in RAM move to the card while it keeps keep_free bytes free.
++    // Nothing on the card may use the experts meanwhile.
++    bool   to_ram(size_t bytes);
++    void   to_card(size_t keep_free);
++    void   settle();   // exchanges pages until no page in RAM is hotter than one on the card
++
++    size_t card_bytes() const { return on_card_ * vmm::page_bytes(); }
++    size_t ram_bytes()  const { return (pages_.size() - on_card_) * vmm::page_bytes(); }
++    double ram_share()  const;   // of all reads of expert memory
++    void   release();
++
++private:
++    struct Piece { vmm::Page page; double heat; bool on_card; };
++    struct Range { CUdeviceptr base; size_t bytes; };
++    bool move(Piece& p, bool on_card);
++    size_t coldest_on_card() const;
++    size_t hottest_in_ram() const;
++
++    std::vector<Range> ranges_;
++    std::vector<Piece> pages_;      // sorted by heat, hottest first, once settle() has run
++    size_t on_card_ = 0;
++    CUdeviceptr spare_ = 0;         // an address to fill a new page at before it takes its place
++};
++
++inline size_t free_vram() {
++    size_t free = 0, total = 0;
++    CUDA_CHECK(cudaMemGetInfo(&free, &total));
++    return free;
++}
++
++} // namespace cpm5
+diff --git a/src/engine.cu b/src/engine.cu
+index a2f4357..cca1e56 100644
+--- a/src/engine.cu
++++ b/src/engine.cu
+@@ -1,4 +1,9 @@
++#include <cfloat>
++#include <climits>
++#include <cstring>
++#include <cmath>
+ #include "engine.h"
++#include "elastic.h"
+ #include "kernels.cuh"
+ #include <algorithm>
+ #include <chrono>
+@@ -43,6 +48,56 @@ void CPM5Engine::destroy() {
+     graph_splits_        = 0;
+ }
+ 
++void CPM5Engine::make_room(int tokens) {
++    tokens = std::min(tokens, kv_.max_ctx);
++    KVCache* const caches[2] = {&kv_, dspark_.is_loaded() ? &dspark_.kv() : nullptr};
++    size_t need = 0;
++    for (const KVCache* c : caches)
++        if (c && tokens > c->backed()) need += (size_t)(c->rows_for(tokens) - c->rows_for(c->backed())) * c->row_bytes();
++    if (!need) return;
++    CUDA_CHECK(cudaStreamSynchronize(stream_));
++    const size_t free = free_vram();
++    if (free < need + opts_.reserve) weights_.experts.to_ram(need + opts_.reserve - free);
++    for (KVCache* c : caches) {
++        while (c && !c->back(tokens)) {
++            if (!weights_.experts.to_ram(c->row_bytes())) {
++                fprintf(stderr, "[room] no memory for %d tokens: another program took it\n", tokens);
++                std::exit(1);
++            }
++        }
++    }
++    print_room();
++}
++
++void CPM5Engine::room_back(int tokens) {
++    if (kv_.rows_for(tokens) >= kv_.k_pages.pages()) return;
++    CUDA_CHECK(cudaStreamSynchronize(stream_));
++    kv_.give_back(tokens);
++    if (dspark_.is_loaded()) dspark_.kv().give_back(tokens);
++    weights_.experts.to_card(opts_.reserve);
++    print_room();
++}
++
++void CPM5Engine::print_room() const {
++    printf("[room] KV for %d tokens, %.0f MiB of experts in RAM (%.1f%% of the reads)\n", kv_.backed(),
++           (double)weights_.experts.ram_bytes() / (1024.0 * 1024.0), 100.0 * weights_.experts.ram_share());
++}
++
++// Once everything has its memory: refuses a window that could not fill up, and gives the experts what was kept too much.
++bool CPM5Engine::settle_room() {
++    size_t more = (size_t)(kv_.rows_for(kv_.max_ctx) - kv_.k_pages.pages()) * kv_.row_bytes();
++    if (dspark_.is_loaded()) more += (size_t)(dspark_.kv().rows_for(kv_.max_ctx) - dspark_.kv().k_pages.pages()) * dspark_.kv().row_bytes();
++    const size_t have = free_vram() + weights_.experts.card_bytes();
++    if (more + opts_.reserve <= have) {
++        weights_.experts.to_card(opts_.reserve + ((size_t)128 << 20));   // the graphs are still to come
++        print_room();
++        return true;
++    }
++    fprintf(stderr, "[room] a window of %d tokens does not fit: %.0f MiB missing with all experts in RAM\n", opts_.max_ctx,
++            (double)(more + opts_.reserve - have) / (1024.0 * 1024.0));
++    return false;
++}
++
+ void CPM5Engine::alloc_scratch() {
+     auto align256 = [](size_t n) -> size_t { return (n + 255) & ~size_t(255); };
+     const int C = MAX_PREFILL_CHUNK;
+@@ -161,13 +216,16 @@ bool CPM5Engine::init(const std::string& gguf_path, const EngineOptions& opts) {
+            cfg_.n_layers, cfg_.hidden_size, cfg_.n_heads, cfg_.n_kv_heads, cfg_.gqa_ratio,
+            cfg_.n_experts, cfg_.n_shared_experts, cfg_.n_experts_used, cfg_.vocab_size);
+ 
+-    if (!weights_.load_from_gguf(gguf, cfg_)) return false;
++    // The first part of the KV, its scales, the scratch and the graphs; the drafter has 0.9 GB with its scratch.
++    const size_t keep = opts_.reserve + ((size_t)800 << 20) + (opts_.drafter ? (size_t)1000 << 20 : 0);
++    if (!weights_.load_from_gguf(gguf, cfg_, keep)) return false;
+     if (!kv_.alloc(cfg_, opts_.max_ctx, opts_.kv_type)) return false;
+     alloc_scratch();
+ 
+     launch_argmax(d_logits_, cfg_.vocab_size, d_cur_token_, stream_);
+     CUDA_CHECK(cudaStreamSynchronize(stream_));
+ 
++    if (!opts_.drafter && !settle_room()) return false;
+     reset();
+     printf("[engine] Ready. Total allocated VRAM: %.2f MiB\n",
+            (double)total_vram_bytes() / (1024.0 * 1024.0));
+@@ -221,6 +279,7 @@ bool CPM5Engine::init_dspark(const std::string& dspark_gguf_path, int n_draft_ma
+         CUDA_CHECK(cudaMallocHost(&h_verify_logits_pinned_, (size_t)MAX_VERIFY_M * cfg_.vocab_size * sizeof(float)));
+     }
+ 
++    if (!settle_room()) return false;
+     reset();
+     printf("[dspark] Ready (n_draft_max=%d, conf_min=%.2f). Combined VRAM: %.2f MiB\n",
+            dspark_n_draft_max_, dspark_conf_threshold_,
+@@ -572,6 +631,7 @@ void CPM5Engine::verify_batch_dp4a(const int* tokens, int M, int start_pos) {
+ 
+ void CPM5Engine::prefill_raw(const int* tokens, int n_total, bool inject_dspark) {
+     const bool do_taps = inject_dspark && dspark_.is_loaded();
++    make_room(pos_ + n_total + 1);
+     for (int off = 0; off < n_total; off += MAX_PREFILL_CHUNK) {
+         const int chunk = std::min(MAX_PREFILL_CHUNK, n_total - off);
+         const int start_pos = pos_;
+@@ -737,6 +797,7 @@ int CPM5Engine::prefill_cached(
+     kv_tokens_.resize(lcp);
+     CUDA_CHECK(cudaMemcpyAsync(d_pos_, &pos_, sizeof(int), cudaMemcpyHostToDevice, stream_));
+ 
++    room_back(n_total + 1);
+     const int n_new = n_total - lcp;
+     auto t0 = std::chrono::steady_clock::now();
+     prefill_raw(tokens.data() + lcp, n_new);
+@@ -759,6 +820,7 @@ int CPM5Engine::decode_step_greedy(int token_id) {
+     CUDA_CHECK(cudaMemcpyAsync(d_cur_token_, &token_id, sizeof(int), cudaMemcpyHostToDevice, stream_));
+     CUDA_CHECK(cudaMemcpyAsync(d_pos_, &pos_, sizeof(int), cudaMemcpyHostToDevice, stream_));
+ 
++    make_room(pos_ + 1);
+     int splits = choose_num_splits(pos_ + 1);
+     if (opts_.use_graph) {
+         ensure_decode_graph(splits);
+@@ -782,6 +844,7 @@ int CPM5Engine::decode_step_sampled(
+     CUDA_CHECK(cudaMemcpyAsync(d_cur_token_, &token_id, sizeof(int), cudaMemcpyHostToDevice, stream_));
+     CUDA_CHECK(cudaMemcpyAsync(d_pos_, &pos_, sizeof(int), cudaMemcpyHostToDevice, stream_));
+ 
++    make_room(pos_ + 1);
+     int splits = choose_num_splits(pos_ + 1);
+     if (opts_.use_graph) {
+         ensure_decode_graph(splits);
+@@ -919,6 +982,7 @@ void CPM5Engine::speculative_step(
+     out.hit_stop   = false;
+     if (max_emit <= 0 || pos_ >= opts_.max_ctx - 1) return;
+ 
++    make_room(pos_ + MAX_VERIFY_M + 1);
+     const int pos0 = pos_;
+     const int max_room = opts_.max_ctx - 1 - pos0;
+     const int eff_draft_max = std::min({dspark_n_draft_max_, max_emit - 1, max_room - 1});
+@@ -1090,7 +1154,8 @@ std::vector<int> CPM5Engine::generate_greedy(
+ 
+     for (int step = 1; step < max_new_tokens; ++step) {
+         if (pos_ >= opts_.max_ctx - 1) break;
+-        int splits = choose_num_splits(pos_ + 1);
++        make_room(pos_ + 1);
++    int splits = choose_num_splits(pos_ + 1);
+         if (opts_.use_graph) {
+             ensure_decode_graph(splits);
+             CUDA_CHECK(cudaGraphLaunch(decode_exec_, stream_));
+@@ -1135,16 +1200,8 @@ BenchResult CPM5Engine::benchmark(int depth, int n_pp, int n_tg, int reps) {
+     }
+ 
+     if (depth > 0) {
+-        if (kv_.k_scale) {
+-            size_t sb = (size_t)cfg_.n_layers * cfg_.n_kv_heads * kv_.max_ctx *
+-                        (kv_.type == KVType::Q8_0 ? 4 : 1) * sizeof(__half);
+-            CUDA_CHECK(cudaMemsetAsync(kv_.k_scale, 0, sb, stream_));
+-            CUDA_CHECK(cudaMemsetAsync(kv_.v_scale, 0, sb, stream_));
+-        }
+-        size_t db = (size_t)cfg_.n_layers * cfg_.n_kv_heads * kv_.max_ctx * cfg_.head_dim *
+-                    (kv_.type == KVType::F16 ? 2 : 1);
+-        CUDA_CHECK(cudaMemsetAsync(kv_.k_data, 0, db, stream_));
+-        CUDA_CHECK(cudaMemsetAsync(kv_.v_data, 0, db, stream_));
++        make_room(depth + n_pp + n_tg);
++        kv_.zero(stream_);
+         CUDA_CHECK(cudaStreamSynchronize(stream_));
+     }
+ 
+@@ -1167,6 +1224,7 @@ BenchResult CPM5Engine::benchmark(int depth, int n_pp, int n_tg, int reps) {
+     }
+ 
+     if (n_tg > 0) {
++        make_room(depth + n_tg);
+         int splits = choose_num_splits(depth + n_tg);
+         if (opts_.use_graph) ensure_decode_graph(splits);
+ 
+@@ -1206,6 +1264,53 @@ BenchResult CPM5Engine::benchmark(int depth, int n_pp, int n_tg, int reps) {
+     return res;
+ }
+ 
++bool CPM5Engine::score(const std::vector<int>& tokens, const std::string& out, const std::string& ref) {
++    if (!d_verify_logits_) {
++        fprintf(stderr, "[score] needs a drafter (-md): its buffers hold the rows\n");
++        return false;
++    }
++    FILE* f = fopen(ref.empty() ? out.c_str() : ref.c_str(), ref.empty() ? "wb" : "rb");
++    if (!f) return false;
++    const int V = cfg_.vocab_size, n = (int)tokens.size() / MAX_VERIFY_M * MAX_VERIFY_M;
++    make_room(n + MAX_VERIFY_M);
++    std::vector<__half> row(V);
++    std::vector<double> p(V), q(V);
++    double kld = 0.0, worst = 0.0;
++    int same = 0;
++    auto log_softmax = [&](auto&& at, std::vector<double>& l) {
++        double top = -1e300, sum = 0.0;
++        for (int i = 0; i < V; ++i) { l[i] = at(i); top = std::max(top, l[i]); }
++        for (double x : l) sum += std::exp(x - top);
++        const double z = top + std::log(sum);
++        for (double& x : l) x -= z;
++        return (int)(std::max_element(l.begin(), l.end()) - l.begin());
++    };
++    for (int pos = 0; pos < n; pos += MAX_VERIFY_M) {
++        verify_batch_dp4a(tokens.data() + pos, MAX_VERIFY_M, pos);
++        CUDA_CHECK(cudaMemcpyAsync(h_verify_logits_pinned_, d_verify_logits_, (size_t)MAX_VERIFY_M * V * sizeof(float), cudaMemcpyDeviceToHost, stream_));
++        CUDA_CHECK(cudaStreamSynchronize(stream_));
++        for (int m = 0; m < MAX_VERIFY_M; ++m) {
++            const float* x = h_verify_logits_pinned_ + (size_t)m * V;
++            if (ref.empty()) {
++                for (int i = 0; i < V; ++i) row[i] = __float2half(x[i]);
++                if (fwrite(row.data(), sizeof(__half), V, f) != (size_t)V) return false;
++                continue;
++            }
++            if (fread(row.data(), sizeof(__half), V, f) != (size_t)V) return false;
++            const int a = log_softmax([&](int i) { return (double)__half2float(row[i]); }, p);
++            const int b = log_softmax([&](int i) { return (double)x[i]; }, q);
++            double d = 0.0;
++            for (int i = 0; i < V; ++i) d += std::exp(p[i]) * (p[i] - q[i]);
++            kld += d;
++            worst = std::max(worst, d);
++            same += a == b;
++        }
++    }
++    fclose(f);
++    if (!ref.empty()) printf("[score] %d tokens, kv=%s: KLD %.5f, worst token %.3f, same top token %.2f%%\n", n, kv_type_name(kv_.type), kld / n, worst, 100.0 * same / n);
++    return true;
++}
++
+ void CPM5Engine::profile_decode(int depth, int reps) {
+     benchmark(depth, 0, 16, 1);
+ 
+diff --git a/src/engine.h b/src/engine.h
+index 37869d6..8ce148e 100644
+--- a/src/engine.h
++++ b/src/engine.h
+@@ -19,6 +19,8 @@ struct EngineOptions {
+     int    max_ctx   = 8192;
+     KVType kv_type   = KVType::F16;
+     bool   use_graph = true;
++    bool   drafter   = false;                // a drafter follows: its memory is kept free while the experts load
++    size_t reserve   = (size_t)600 << 20;    // of the card, for the desktop and other programs
+ };
+ 
+ struct SamplingParams {
+@@ -100,6 +102,9 @@ public:
+ 
+     BenchResult benchmark(int depth, int n_pp, int n_tg, int reps = 3);
+     void profile_decode(int depth, int reps = 20);
++    // Runs the text through the verification path, 8 tokens at a time. Without ref the logits of all rows go to out as
++    // half floats; with ref they are compared with such a file: mean KL divergence and top-1 agreement.
++    bool score(const std::vector<int>& tokens, const std::string& out, const std::string& ref);
+ 
+     std::vector<std::pair<int, float>> get_top_logits(int k = 10);
+ 
+@@ -109,7 +114,7 @@ public:
+     const std::string&   chat_template_str() const { return chat_template_str_; }
+     int current_pos() const { return pos_; }
+     size_t total_vram_bytes() const {
+-        return weights_.total_vram_bytes + kv_.vram_bytes + scratch_bytes_
++        return weights_.total_vram_bytes + weights_.experts.card_bytes() + kv_.vram_bytes + scratch_bytes_
+              + dspark_.total_vram_bytes() + dspark_verify_bytes_;
+     }
+ 
+@@ -198,6 +203,12 @@ private:
+     int*    h_verify_argmax_pinned_ = nullptr; // [MAX_VERIFY_M]
+     float*  h_verify_logits_pinned_ = nullptr; // [MAX_VERIFY_M, vocab_size]
+ 
++    // Memory for a conversation of so many tokens; the least used experts move to RAM for it. room_back returns to them
++    // what a shorter conversation does not need.
++    void make_room(int tokens);
++    void room_back(int tokens);
++    void print_room() const;
++    bool settle_room();
+     void alloc_scratch();
+     void enqueue_decode_step(int num_splits, cudaStream_t stream);
+     void enqueue_verify_batch(int M, int splits, cudaStream_t stream);
+diff --git a/src/expert_heat.inc b/src/expert_heat.inc
+new file mode 100644
+index 0000000..d4a34af
+--- /dev/null
++++ b/src/expert_heat.inc
+@@ -0,0 +1,29 @@
++// How often each routed expert of layers 1..27 is used, in % of the layer's mean. From the importance matrix of
++// bartowski/MiniCPM5-15B-A2.5B-GGUF, 4.5 million choices per layer.
++{127,90,99,122,101,81,76,108,139,126,67,332,68,117,74,107,162,117,84,90,80,93,74,100,116,122,121,95,114,84,65,98,129,100,73,86,137,101,97,109,70,107,130,128,112,82,98,136,76,136,121,138,140,87,100,95,94,95,75,129,96,128,81,113,101,97,109,103,68,79,84,79,112,97,87,79,70,103,81,96,122,87,85,101,86,108,92,261,77,104,105,83,95,88,93,104,28,89,96,89,97,76,108,85,114,98,95,80,62,109,110,130,106,81,99,69,50,114,58,89,85,83,106,110,52,83,91,113,89,117,102,54,81,70,116,131,88,103,61,76,97,120,84,98,97,103,131,100,88,109,80,64,114,81,129,141,101,97,142,102},
++{95,103,107,108,83,79,117,80,103,50,95,60,74,56,78,141,74,103,104,148,113,76,90,112,98,251,82,116,87,71,104,86,41,84,127,110,78,111,113,119,204,125,107,110,127,124,65,99,56,106,86,87,97,120,93,91,78,90,119,50,101,99,73,85,94,74,209,109,99,79,101,78,92,102,111,72,78,94,81,115,85,153,97,120,96,111,128,101,103,87,98,130,160,92,77,82,74,84,62,83,101,102,75,82,76,88,136,97,129,89,89,87,141,76,129,102,83,97,180,85,78,117,129,119,98,65,89,79,112,147,55,88,82,53,93,76,82,55,96,79,81,125,153,73,124,183,107,104,138,91,77,115,169,73,85,135,83,130,89,98},
++{55,88,124,343,103,57,69,41,66,85,222,89,79,57,74,127,97,68,277,65,60,150,53,79,166,80,196,101,112,75,95,111,101,59,73,102,97,145,129,100,97,67,81,79,150,112,127,73,80,87,147,96,64,78,128,109,101,115,110,62,75,71,140,136,63,81,142,118,121,138,106,148,108,130,75,94,60,32,86,46,141,87,102,48,122,80,146,51,102,227,52,69,63,99,58,91,131,123,94,148,119,67,84,202,89,52,71,145,79,89,100,77,86,87,70,102,71,144,60,121,149,101,57,79,97,71,80,130,111,87,61,91,111,82,106,44,114,143,70,115,103,101,95,84,126,125,67,98,119,120,66,104,97,41,111,95,86,89,78,146},
++{104,113,45,101,81,76,80,79,130,18,51,70,55,43,106,83,78,51,51,123,181,61,91,84,101,38,153,79,161,66,112,89,71,69,42,66,162,29,64,46,63,67,91,78,58,80,107,103,98,168,97,37,223,131,117,90,186,79,87,59,85,51,115,225,92,57,76,70,48,90,42,96,101,93,68,229,41,112,123,56,358,59,61,193,65,31,80,118,89,75,91,79,24,78,121,59,54,64,61,142,50,73,90,53,46,123,84,166,87,83,85,123,23,52,432,73,88,123,120,107,88,278,71,412,55,65,53,87,108,76,90,93,32,81,308,78,217,224,13,23,24,201,45,128,270,68,70,82,92,136,49,142,52,81,60,71,184,431,101,88},
++{88,141,165,95,25,87,118,55,39,112,149,86,33,71,71,96,69,124,43,84,63,103,74,253,66,112,81,93,144,58,79,74,215,55,47,45,61,74,58,113,62,221,113,145,34,52,35,109,206,26,37,113,122,88,102,91,202,237,52,105,37,61,39,37,38,62,31,44,169,192,134,65,86,69,36,86,101,128,28,156,83,143,53,65,112,100,196,119,47,38,25,76,37,123,30,51,45,67,50,85,62,61,69,105,21,45,65,212,124,416,260,47,120,63,82,174,119,60,292,39,30,453,49,109,130,52,95,77,91,144,42,96,73,69,35,341,122,17,95,341,30,119,162,466,28,32,92,51,69,94,29,65,54,272,103,51,26,44,153,250},
++{127,48,331,134,68,134,100,34,99,49,100,48,95,49,110,52,138,53,86,75,108,54,21,78,26,92,137,41,83,46,54,183,95,35,32,55,98,70,127,79,107,136,382,19,68,91,516,45,54,61,81,201,155,119,81,189,121,99,100,15,49,65,41,100,108,184,36,38,60,108,87,27,110,103,84,353,48,49,114,27,92,45,45,113,107,69,96,110,38,138,120,77,89,122,34,68,51,73,114,54,99,196,104,226,86,131,23,64,102,30,48,21,55,57,90,54,100,69,21,82,151,96,441,147,58,189,54,85,65,131,100,157,80,133,125,72,80,86,144,85,24,79,96,245,59,77,419,136,67,164,51,38,123,94,231,28,71,97,64,165},
++{40,44,99,99,113,92,76,47,65,82,62,59,57,55,46,46,109,124,69,190,19,146,80,78,73,144,59,63,80,72,93,99,71,59,96,143,66,116,44,102,42,127,216,244,82,76,141,141,77,192,50,92,183,155,98,132,223,87,30,113,97,107,87,43,99,29,74,66,183,64,283,95,123,81,65,99,94,387,54,74,77,96,94,115,102,116,50,141,58,196,79,89,85,92,296,44,78,86,81,103,78,75,63,130,44,92,125,91,112,39,94,68,145,148,72,120,53,75,51,94,59,54,253,125,114,78,129,51,72,84,139,106,65,243,128,72,185,116,115,58,73,87,83,76,66,71,62,82,25,126,97,250,81,198,185,51,53,102,83,75},
++{315,62,68,96,153,134,129,73,106,67,143,91,110,144,98,60,102,276,159,72,145,149,75,84,53,63,146,95,104,98,124,34,47,115,180,95,38,69,61,107,106,37,101,122,50,82,60,82,86,67,60,107,77,103,158,86,172,157,74,43,49,54,76,66,193,71,125,67,57,80,42,130,50,105,84,104,93,102,372,140,56,90,82,78,103,120,92,75,88,114,79,43,58,71,130,67,87,124,108,134,183,69,73,87,34,69,84,69,120,91,35,107,138,86,90,106,80,118,45,75,105,57,55,89,85,90,166,166,83,117,221,63,135,91,62,94,80,132,85,99,105,118,112,287,77,76,118,210,38,73,50,108,77,68,119,104,82,46,178,92},
++{85,140,86,184,94,72,475,41,244,84,69,59,151,93,33,86,50,135,42,258,234,90,79,62,54,106,145,74,78,95,113,78,35,59,172,109,117,66,43,53,183,90,273,61,143,121,53,63,134,53,251,166,103,73,153,111,107,65,71,151,68,95,75,91,428,100,63,110,33,63,88,68,113,67,28,107,73,68,88,139,84,128,27,60,84,90,90,79,82,341,90,55,194,23,77,46,107,69,147,77,140,88,83,95,71,29,150,48,125,37,52,71,63,119,53,53,55,91,238,52,96,73,212,53,28,101,58,73,461,62,28,40,43,110,59,72,122,68,59,99,65,57,108,59,76,32,38,87,62,79,31,34,75,151,30,153,134,97,82,243},
++{29,249,57,76,74,38,56,140,73,108,80,98,114,27,114,37,136,132,42,87,103,88,97,29,93,133,176,164,36,188,383,34,71,59,158,158,81,381,64,39,66,90,179,39,61,84,116,95,51,53,49,112,137,75,130,166,27,61,68,76,68,159,125,88,55,41,42,72,84,92,81,215,74,83,111,101,91,120,84,71,96,222,152,109,110,99,110,75,104,91,255,56,102,27,51,67,94,31,139,46,77,54,109,109,104,156,54,34,24,62,137,20,100,68,65,36,175,83,224,70,93,50,113,97,34,97,106,79,230,276,68,52,171,118,130,168,83,80,35,119,120,48,246,86,31,20,238,87,76,105,51,141,156,60,36,323,67,94,51,79},
++{52,45,65,86,98,72,229,66,69,75,45,312,89,83,91,67,27,101,63,66,5,71,98,89,61,29,35,69,80,110,51,68,70,91,246,65,119,30,110,88,147,46,132,62,38,94,179,96,164,44,92,22,80,319,346,210,30,62,91,29,89,26,87,127,48,89,117,18,28,69,57,212,31,125,83,65,98,78,96,368,29,85,234,81,21,75,166,178,68,41,70,82,39,138,115,104,76,87,88,43,61,82,163,50,60,220,258,102,186,144,64,98,63,93,68,421,74,37,41,93,35,50,23,61,242,67,238,72,24,86,74,132,39,64,75,181,93,32,77,31,41,67,155,285,145,96,335,78,65,84,66,140,70,261,140,111,146,72,87,79},
++{109,41,118,472,33,32,66,135,74,112,111,52,40,21,69,176,59,33,65,73,60,83,61,48,88,49,145,46,94,79,54,51,52,105,131,134,78,57,36,158,79,73,238,68,60,126,28,117,105,357,31,62,56,74,110,68,83,136,250,300,126,54,32,62,50,45,31,55,43,45,92,81,78,153,128,76,67,22,79,25,236,53,74,265,106,129,66,104,36,67,59,79,95,130,214,128,224,35,36,54,37,18,67,117,47,52,350,76,91,52,62,80,268,91,110,76,63,86,136,168,146,119,457,117,37,128,60,70,113,65,85,85,55,81,95,62,80,86,36,73,137,151,51,49,69,128,327,77,150,53,76,124,42,70,167,67,109,260,92,248},
++{60,82,65,26,102,113,47,53,226,206,106,106,36,75,64,51,142,111,71,65,74,38,153,27,7,99,87,95,118,97,92,56,148,49,154,109,49,50,60,49,64,267,130,46,126,97,83,94,103,162,134,167,166,194,73,211,105,106,134,108,75,56,43,66,57,271,21,29,61,140,336,77,72,114,128,41,70,102,45,44,181,61,338,183,48,79,81,241,61,138,26,75,33,232,105,113,107,36,79,124,44,105,31,39,105,79,126,37,49,61,84,115,82,135,67,137,85,97,16,49,60,111,34,48,35,97,141,81,74,82,29,79,79,91,120,84,128,108,76,106,89,186,60,98,60,102,249,72,119,679,63,89,94,15,58,96,74,93,133,187},
++{62,70,89,433,11,180,68,75,143,72,119,198,77,209,51,24,42,106,74,83,72,107,72,87,93,132,178,51,138,130,65,86,225,88,98,135,96,96,59,120,39,93,52,74,97,35,108,45,32,89,97,56,116,148,79,324,42,51,40,335,46,97,47,50,39,71,126,47,29,29,45,68,221,160,69,60,64,56,79,88,73,115,32,68,77,79,136,51,76,54,35,261,87,114,38,68,99,39,86,82,57,47,83,82,63,298,39,114,108,85,125,22,78,178,103,107,17,147,118,86,110,54,113,116,435,224,53,96,285,55,151,95,145,74,62,119,398,30,151,80,40,69,88,60,104,42,98,188,115,119,158,125,58,78,111,75,44,41,71,89},
++{55,182,106,98,150,93,99,70,56,49,69,116,111,172,56,77,266,71,112,86,294,78,62,85,31,41,28,124,84,595,160,61,56,23,99,151,74,97,84,34,146,15,128,52,109,31,52,75,147,179,59,108,39,56,63,98,103,38,47,86,150,64,84,70,50,51,58,134,172,80,27,84,58,84,260,151,68,58,99,49,46,56,267,58,118,127,38,75,146,60,187,145,65,379,26,97,90,49,181,192,141,209,193,108,43,79,99,88,92,33,26,109,107,98,84,36,22,4,100,117,72,255,58,42,81,79,61,79,116,46,77,46,140,256,103,118,44,53,133,28,30,64,68,89,123,64,101,50,107,71,116,80,76,266,301,61,65,141,119,95},
++{49,31,23,90,56,58,180,93,149,174,9,266,42,85,103,39,115,36,96,68,83,76,44,89,160,49,96,150,129,226,99,110,110,74,170,95,41,40,148,48,48,156,91,77,78,126,121,73,78,54,41,72,137,92,107,61,109,106,115,135,65,114,63,100,83,67,83,76,31,82,120,101,33,23,106,102,81,105,120,367,42,126,43,96,23,90,101,656,57,87,192,87,90,92,33,177,92,131,62,88,149,102,74,10,112,52,159,235,51,51,309,147,23,148,115,58,80,73,81,55,62,75,85,35,48,93,73,42,64,73,88,119,63,62,55,71,93,121,90,60,94,149,98,145,322,141,219,74,58,78,81,51,226,130,77,118,64,110,115,139},
++{98,77,93,98,38,109,63,95,42,121,41,132,75,138,69,20,15,89,99,73,151,131,189,60,249,187,79,83,56,118,60,70,48,40,111,64,107,80,59,131,215,82,96,104,50,18,87,108,236,68,110,105,167,80,74,76,122,108,87,164,216,69,106,87,158,178,98,116,105,64,270,125,74,307,99,158,83,40,42,88,69,115,73,76,82,74,110,110,41,84,150,54,94,79,82,100,177,107,73,82,65,110,57,75,89,68,109,72,53,173,99,59,39,66,94,86,289,34,60,64,146,230,62,170,94,39,138,90,83,82,61,159,68,264,40,95,113,125,31,128,121,102,47,59,28,103,129,63,107,122,106,38,115,128,237,104,42,58,119,65},
++{103,58,120,107,110,25,177,111,95,40,109,227,39,103,14,102,131,54,103,62,43,99,32,40,115,348,88,49,84,126,114,163,180,157,28,136,94,133,72,52,120,40,108,184,20,163,22,182,79,99,225,81,143,98,129,99,103,85,9,136,77,115,177,64,215,57,92,100,100,99,71,116,179,83,37,131,109,74,87,101,118,108,108,75,108,133,79,19,79,108,155,49,139,94,75,72,125,95,35,83,142,91,89,185,79,63,81,72,12,113,73,132,112,176,67,82,176,76,95,56,13,30,88,33,43,13,130,96,103,104,93,175,189,140,54,109,42,118,68,66,86,71,77,133,125,105,85,115,52,117,109,68,242,82,153,161,121,86,123,102},
++{105,53,68,118,95,123,31,75,69,92,9,44,58,80,102,136,125,63,15,125,144,167,112,82,80,144,71,140,89,83,74,90,28,75,40,195,16,192,57,19,24,99,49,521,98,96,90,128,119,118,16,141,127,61,81,93,31,112,116,136,45,52,61,98,59,11,182,38,101,74,66,139,101,21,126,138,112,216,77,133,96,107,147,155,135,101,80,139,101,42,130,97,60,97,139,110,102,12,99,87,115,86,40,266,140,30,224,43,139,42,27,150,96,121,95,335,117,94,82,123,63,291,116,45,108,123,25,71,103,117,88,181,75,91,223,37,112,64,265,82,38,137,91,98,75,117,14,14,128,115,52,80,222,89,83,98,84,53,75,64},
++{176,144,51,83,84,137,55,133,77,67,258,144,143,73,14,69,21,78,23,81,120,95,68,90,55,124,70,93,375,93,190,60,217,19,66,84,111,48,36,137,79,27,91,136,39,30,95,108,61,65,175,21,314,82,53,85,82,113,61,103,121,77,123,406,35,59,68,63,154,86,74,42,93,94,54,105,21,100,90,103,94,81,129,46,83,41,101,63,149,139,40,70,44,91,142,68,70,74,64,87,129,264,65,66,71,123,197,119,86,25,90,100,49,89,191,114,89,158,76,37,197,130,86,94,130,73,49,28,53,182,102,125,69,36,17,41,537,145,77,139,173,36,78,132,106,209,26,132,230,83,119,35,38,100,31,92,107,63,195,37},
++{30,52,445,84,163,128,80,111,80,92,82,115,50,181,103,103,58,125,41,50,148,79,76,64,39,103,157,248,92,46,131,101,149,65,104,94,89,124,66,33,66,50,65,30,130,84,79,73,242,305,106,102,40,66,96,97,39,91,90,44,60,19,44,75,125,150,90,87,169,60,154,56,68,275,75,59,114,97,202,194,83,16,133,72,53,16,93,215,27,67,25,106,27,138,78,104,68,114,19,244,79,69,38,65,128,178,161,221,88,124,53,155,78,140,16,82,37,30,61,157,16,71,84,46,97,68,112,312,98,214,107,46,68,183,149,70,109,92,87,322,70,56,30,97,43,79,90,35,172,222,144,62,166,20,96,145,78,34,55,50},
++{53,46,36,88,80,30,101,94,23,163,115,52,81,115,84,71,30,50,67,176,145,81,103,240,41,44,376,20,44,37,95,124,52,168,46,62,75,315,50,108,49,75,41,122,116,36,132,73,74,144,212,40,51,132,123,440,96,160,35,292,132,175,65,87,83,95,117,86,266,76,53,66,163,164,62,264,53,88,139,113,28,109,30,106,88,59,100,48,139,55,114,114,211,153,157,72,70,57,74,50,66,115,39,138,97,155,93,199,118,62,82,160,99,85,55,67,85,130,98,34,88,155,35,89,103,85,85,22,53,14,145,109,66,222,94,139,96,89,35,29,38,43,219,85,13,44,56,54,116,263,152,108,63,176,109,29,38,107,41,113},
++{103,88,38,170,51,48,101,58,78,15,69,95,121,534,13,56,56,35,128,60,79,28,140,124,125,48,21,29,144,133,186,40,75,127,97,43,279,119,122,63,38,39,122,55,27,81,98,126,51,75,34,80,128,118,188,141,65,117,109,64,67,123,62,104,64,34,34,116,124,230,123,52,126,110,262,43,79,74,140,49,49,97,231,15,29,159,99,45,100,102,64,43,85,118,129,81,69,99,146,288,91,96,218,127,69,110,71,138,130,26,55,119,120,13,119,46,115,44,196,106,181,90,37,81,38,85,70,171,55,55,80,101,76,17,167,79,76,56,80,60,134,280,67,52,245,156,70,38,105,229,245,43,126,163,33,79,86,252,87,86},
++{125,57,98,58,108,153,38,396,20,153,71,51,57,185,71,96,107,188,148,242,78,107,59,123,317,77,45,52,58,21,52,132,132,60,13,416,77,60,54,116,24,123,59,155,113,138,72,49,155,40,10,50,70,134,50,9,80,59,90,131,99,139,134,86,90,141,90,81,87,159,109,64,92,316,48,15,41,74,118,18,128,58,128,144,459,57,163,135,69,129,71,228,80,37,152,45,14,105,157,64,34,57,65,75,202,116,35,161,119,81,92,78,142,53,90,62,35,31,73,129,46,18,29,45,64,136,87,96,61,62,115,169,67,78,214,28,132,104,100,51,43,222,53,151,82,132,144,63,116,105,72,141,109,77,68,84,66,153,146,31},
++{146,114,89,74,14,151,151,9,29,200,11,103,100,166,52,156,69,139,126,156,89,14,263,105,166,116,35,230,79,114,199,130,96,131,94,253,69,138,47,193,159,97,58,105,35,119,45,120,113,68,70,85,65,99,67,53,187,52,96,10,36,42,113,88,103,346,91,103,94,79,55,115,65,126,77,54,165,59,90,29,64,62,56,90,77,53,94,143,97,114,70,219,103,88,323,244,42,9,64,179,44,56,130,85,95,93,126,10,50,185,92,57,48,67,21,51,57,59,167,213,70,122,141,22,36,14,263,56,28,27,137,128,95,92,11,159,69,61,63,187,86,139,148,137,45,216,63,95,87,149,76,75,103,48,28,131,214,60,117,56},
++{228,125,61,60,230,54,78,148,51,103,67,63,94,11,301,134,198,30,61,42,112,115,74,106,201,122,135,125,104,47,89,38,208,150,156,139,87,68,118,34,61,148,142,99,64,128,262,146,118,78,169,37,102,97,93,107,133,88,35,100,53,144,50,78,52,217,95,56,64,32,74,88,59,110,58,128,92,210,55,58,169,130,20,24,149,74,74,83,164,79,37,117,79,320,261,185,79,180,62,77,69,90,51,42,145,149,123,129,54,139,23,107,61,62,91,73,95,40,32,108,54,41,67,113,93,109,58,44,89,113,117,197,13,39,21,56,169,14,15,78,55,147,65,29,85,36,51,129,117,31,119,117,175,137,21,59,350,111,117,155},
++{177,133,159,51,39,87,12,99,91,55,112,126,120,119,24,92,69,127,22,56,49,69,84,66,287,157,85,177,13,37,148,61,57,108,14,125,100,30,124,49,131,193,85,44,99,118,156,240,144,49,43,150,26,74,150,88,114,117,91,31,160,64,84,100,58,283,95,120,104,116,62,11,60,97,23,109,67,80,79,116,27,87,134,57,122,141,155,41,116,29,102,145,37,104,74,118,131,129,17,55,85,127,98,73,49,104,49,159,720,12,491,47,154,95,62,133,248,85,36,53,208,345,55,66,100,102,31,63,88,115,154,135,110,31,70,81,127,37,37,62,98,90,12,37,55,108,178,135,22,72,46,44,81,93,87,82,18,85,135,164},
+diff --git a/src/gguf.cpp b/src/gguf.cpp
+index 2c79820..760c863 100644
+--- a/src/gguf.cpp
++++ b/src/gguf.cpp
+@@ -1,5 +1,12 @@
+ #include "gguf.h"
++#ifdef _WIN32
+ #include <windows.h>
++#else
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
+ #include <stdexcept>
+ 
+ namespace cpm5 {
+@@ -97,6 +104,7 @@ GGUFFile::~GGUFFile() {
+ }
+ 
+ void GGUFFile::close() {
++#ifdef _WIN32
+     if (base_) {
+         UnmapViewOfFile(base_);
+         base_ = nullptr;
+@@ -109,12 +117,17 @@ void GGUFFile::close() {
+         CloseHandle(static_cast<HANDLE>(file_handle_));
+         file_handle_ = nullptr;
+     }
++#else
++    if (base_) munmap(const_cast<uint8_t*>(base_), file_size_);
++    base_ = nullptr;
++#endif
+     tensors_.clear();
+ }
+ 
+ bool GGUFFile::open(const std::string& path) {
+     close();
+ 
++#ifdef _WIN32
+     HANDLE hFile = CreateFileA(
+         path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+@@ -146,6 +159,21 @@ bool GGUFFile::open(const std::string& path) {
+     file_handle_ = hFile;
+     map_handle_  = hMap;
+     base_        = static_cast<const uint8_t*>(view);
++#else
++    const int fd = ::open(path.c_str(), O_RDONLY);
++    struct stat st{};
++    if (fd < 0 || fstat(fd, &st) != 0) {
++        fprintf(stderr, "Failed to open GGUF file: %s\n", path.c_str());
++        if (fd >= 0) ::close(fd);
++        return false;
++    }
++    file_size_ = static_cast<size_t>(st.st_size);
++    void* view = mmap(nullptr, file_size_, PROT_READ, MAP_PRIVATE, fd, 0);
++    ::close(fd);
++    if (view == MAP_FAILED) return false;
++    madvise(view, file_size_, MADV_SEQUENTIAL);
++    base_ = static_cast<const uint8_t*>(view);
++#endif
+ 
+     Cursor cur{base_, base_ + file_size_};
+     uint32_t magic = cur.read<uint32_t>();
+diff --git a/src/gguf.h b/src/gguf.h
+index 1011e4e..c0816d6 100644
+--- a/src/gguf.h
++++ b/src/gguf.h
+@@ -11,6 +11,7 @@ enum GGMLType : uint32_t {
+     GGML_TYPE_F16  = 1,
+     GGML_TYPE_Q8_0 = 8,
+     GGML_TYPE_Q4_K = 12,
++    GGML_TYPE_Q5_K = 13,
+     GGML_TYPE_Q6_K = 14,
+     GGML_TYPE_BF16 = 30,
+ };
+diff --git a/src/kernels.cu b/src/kernels.cu
+index ef85cae..b8b9100 100644
+--- a/src/kernels.cu
++++ b/src/kernels.cu
+@@ -1,3 +1,7 @@
++#include <cfloat>
++#include <climits>
++#include <cstring>
++#include <cmath>
+ #include "kernels.cuh"
+ #include <cmath>
+ #include <cfloat>
+@@ -2658,6 +2662,11 @@ void launch_moe_gu_swiglu_q8_dev(
+     }
+ }
+ 
++// Types of the routed gate, routed up and shared weights of a layer that may come together.
++#define CPM5_FOR_MIXED(X) \
++    X(Q6_K, Q8_0, Q8_0) X(Q6_K, Q6_K, Q8_0) X(Q4_K, Q4_K, Q6_K) X(Q4_K, Q4_K, Q8_0) \
++    X(Q8_0, Q4_K, Q8_0) X(Q4_K, Q8_0, Q8_0) X(Q8_0, Q6_K, Q8_0) X(Q8_0, Q8_0, Q8_0)
++
+ void launch_moe_gu_swiglu_mixed(
+     const WeightMatrix& w_g, const WeightMatrix& w_u, const WeightMatrix& w_sh,
+     const ActQ8* act, const int* top_ids, float* out_f32, int n_tokens, int n_routed_active, cudaStream_t stream) {
+@@ -2666,22 +2675,17 @@ void launch_moe_gu_swiglu_mixed(
+     dim3 block(32, 4);
+     dim3 grid((ff + 3) / 4, n_routed_active + 1, n_tokens);
+     size_t smem = (size_t)n_blk32 * sizeof(ActQ8);
+-    if (w_g.type == WType::Q6_K && w_u.type == WType::Q8_0 && w_sh.type == WType::Q8_0) {
+-        moe_gu_swiglu_mixed_kernel<WType::Q6_K, WType::Q8_0, WType::Q8_0><<<grid, block, smem, stream>>>(
+-            w_g.qs, w_g.qh, w_g.scales, w_u.qs, w_u.qh, w_u.scales, w_sh.qs, w_sh.qh, w_sh.scales,
+-            act, top_ids, out_f32, ff, w_g.cols, n_routed_active);
+-    } else if (w_g.type == WType::Q6_K && w_u.type == WType::Q6_K && w_sh.type == WType::Q8_0) {
+-        moe_gu_swiglu_mixed_kernel<WType::Q6_K, WType::Q6_K, WType::Q8_0><<<grid, block, smem, stream>>>(
+-            w_g.qs, w_g.qh, w_g.scales, w_u.qs, w_u.qh, w_u.scales, w_sh.qs, w_sh.qh, w_sh.scales,
+-            act, top_ids, out_f32, ff, w_g.cols, n_routed_active);
+-    } else if (w_g.type == WType::Q4_K && w_u.type == WType::Q4_K && w_sh.type == WType::Q6_K) {
+-        moe_gu_swiglu_mixed_kernel<WType::Q4_K, WType::Q4_K, WType::Q6_K><<<grid, block, smem, stream>>>(
+-            w_g.qs, w_g.qh, w_g.scales, w_u.qs, w_u.qh, w_u.scales, w_sh.qs, w_sh.qh, w_sh.scales,
+-            act, top_ids, out_f32, ff, w_g.cols, n_routed_active);
+-    } else {
++#define CPM5_MIXED(G, U, S) \
++    if (w_g.type == WType::G && w_u.type == WType::U && w_sh.type == WType::S) { \
++        moe_gu_swiglu_mixed_kernel<WType::G, WType::U, WType::S><<<grid, block, smem, stream>>>( \
++            w_g.qs, w_g.qh, w_g.scales, w_u.qs, w_u.qh, w_u.scales, w_sh.qs, w_sh.qh, w_sh.scales, \
++            act, top_ids, out_f32, ff, w_g.cols, n_routed_active); \
++    } else
++    CPM5_FOR_MIXED(CPM5_MIXED) {
+         fprintf(stderr, "Unsupported mixed MoE quant combo (%d, %d, %d)\n", (int)w_g.type, (int)w_u.type, (int)w_sh.type);
+         std::exit(1);
+     }
++#undef CPM5_MIXED
+ }
+ 
+ void launch_moe_down_reduce_add_norm_dev(
+@@ -2810,22 +2814,17 @@ void launch_moe_gu_swiglu_grouped_mma_mixed(
+     const __half* x_f16, const int* sorted_toks, const MoETile* tiles, const int* d_num_tiles, int max_tiles,
+     int n_routed_experts, __half* out_mid_f16, cudaStream_t stream) {
+     dim3 grid(16, max_tiles);
+-    if (w_g.type == WType::Q6_K && w_u.type == WType::Q8_0 && w_sh.type == WType::Q8_0) {
+-        moe_gu_swiglu_grouped_mma_mixed_kernel<WType::Q6_K, WType::Q8_0, WType::Q8_0><<<grid, 256, 0, stream>>>(
+-            w_g.qs, w_g.qh, w_g.scales, w_u.qs, w_u.qh, w_u.scales, w_sh.qs, w_sh.qh, w_sh.scales,
+-            x_f16, sorted_toks, tiles, d_num_tiles, n_routed_experts, out_mid_f16);
+-    } else if (w_g.type == WType::Q6_K && w_u.type == WType::Q6_K && w_sh.type == WType::Q8_0) {
+-        moe_gu_swiglu_grouped_mma_mixed_kernel<WType::Q6_K, WType::Q6_K, WType::Q8_0><<<grid, 256, 0, stream>>>(
+-            w_g.qs, w_g.qh, w_g.scales, w_u.qs, w_u.qh, w_u.scales, w_sh.qs, w_sh.qh, w_sh.scales,
+-            x_f16, sorted_toks, tiles, d_num_tiles, n_routed_experts, out_mid_f16);
+-    } else if (w_g.type == WType::Q4_K && w_u.type == WType::Q4_K && w_sh.type == WType::Q6_K) {
+-        moe_gu_swiglu_grouped_mma_mixed_kernel<WType::Q4_K, WType::Q4_K, WType::Q6_K><<<grid, 256, 0, stream>>>(
+-            w_g.qs, w_g.qh, w_g.scales, w_u.qs, w_u.qh, w_u.scales, w_sh.qs, w_sh.qh, w_sh.scales,
+-            x_f16, sorted_toks, tiles, d_num_tiles, n_routed_experts, out_mid_f16);
+-    } else {
++#define CPM5_MIXED(G, U, S) \
++    if (w_g.type == WType::G && w_u.type == WType::U && w_sh.type == WType::S) { \
++        moe_gu_swiglu_grouped_mma_mixed_kernel<WType::G, WType::U, WType::S><<<grid, 256, 0, stream>>>( \
++            w_g.qs, w_g.qh, w_g.scales, w_u.qs, w_u.qh, w_u.scales, w_sh.qs, w_sh.qh, w_sh.scales, \
++            x_f16, sorted_toks, tiles, d_num_tiles, n_routed_experts, out_mid_f16); \
++    } else
++    CPM5_FOR_MIXED(CPM5_MIXED) {
+         fprintf(stderr, "Unsupported mixed MoE grouped MMA quant combo (%d, %d, %d)\n", (int)w_g.type, (int)w_u.type, (int)w_sh.type);
+         std::exit(1);
+     }
++#undef CPM5_MIXED
+ }
+ 
+ void launch_moe_down_grouped_mma(
+@@ -2879,22 +2878,17 @@ void launch_moe_gu_swiglu_grouped_dp4a_mixed(
+     dim3 block(32, 8);
+     dim3 grid(ff >> 5, max_tiles);
+     size_t smem = (size_t)max_m * n_blk32 * sizeof(ActQ8);
+-    if (w_g.type == WType::Q6_K && w_u.type == WType::Q8_0 && w_sh.type == WType::Q8_0) {
+-        moe_gu_swiglu_grouped_dp4a_mixed_kernel<WType::Q6_K, WType::Q8_0, WType::Q8_0><<<grid, block, smem, stream>>>(
+-            w_g.qs, w_g.qh, w_g.scales, w_u.qs, w_u.qh, w_u.scales, w_sh.qs, w_sh.qh, w_sh.scales,
+-            act_in, sorted_toks, tiles, d_num_tiles, n_routed_experts, out_act_q8, ff, w_g.cols);
+-    } else if (w_g.type == WType::Q6_K && w_u.type == WType::Q6_K && w_sh.type == WType::Q8_0) {
+-        moe_gu_swiglu_grouped_dp4a_mixed_kernel<WType::Q6_K, WType::Q6_K, WType::Q8_0><<<grid, block, smem, stream>>>(
+-            w_g.qs, w_g.qh, w_g.scales, w_u.qs, w_u.qh, w_u.scales, w_sh.qs, w_sh.qh, w_sh.scales,
+-            act_in, sorted_toks, tiles, d_num_tiles, n_routed_experts, out_act_q8, ff, w_g.cols);
+-    } else if (w_g.type == WType::Q4_K && w_u.type == WType::Q4_K && w_sh.type == WType::Q6_K) {
+-        moe_gu_swiglu_grouped_dp4a_mixed_kernel<WType::Q4_K, WType::Q4_K, WType::Q6_K><<<grid, block, smem, stream>>>(
+-            w_g.qs, w_g.qh, w_g.scales, w_u.qs, w_u.qh, w_u.scales, w_sh.qs, w_sh.qh, w_sh.scales,
+-            act_in, sorted_toks, tiles, d_num_tiles, n_routed_experts, out_act_q8, ff, w_g.cols);
+-    } else {
++#define CPM5_MIXED(G, U, S) \
++    if (w_g.type == WType::G && w_u.type == WType::U && w_sh.type == WType::S) { \
++        moe_gu_swiglu_grouped_dp4a_mixed_kernel<WType::G, WType::U, WType::S><<<grid, block, smem, stream>>>( \
++            w_g.qs, w_g.qh, w_g.scales, w_u.qs, w_u.qh, w_u.scales, w_sh.qs, w_sh.qh, w_sh.scales, \
++            act_in, sorted_toks, tiles, d_num_tiles, n_routed_experts, out_act_q8, ff, w_g.cols); \
++    } else
++    CPM5_FOR_MIXED(CPM5_MIXED) {
+         fprintf(stderr, "Unsupported moe_gu_grouped_dp4a mixed combo (%d, %d, %d)\n", (int)w_g.type, (int)w_u.type, (int)w_sh.type);
+         std::exit(1);
+     }
++#undef CPM5_MIXED
+ }
+ 
+ void launch_moe_down_grouped_dp4a(
+diff --git a/src/main.cpp b/src/main.cpp
+index be3b4df..c65c66c 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -67,6 +67,7 @@ int main(int argc, char** argv) {
+     EngineOptions opts;
+     int max_tokens  = 128;
+     int dump_logits = 0;
++    std::string score_out, score_ref;
+     bool do_bench   = false;
+     bool do_profile = false;
+     int bench_depth = 0;
+@@ -94,8 +95,10 @@ int main(int argc, char** argv) {
+             if (k == "f16")       opts.kv_type = KVType::F16;
+             else if (k == "fp8")  opts.kv_type = KVType::FP8;
+             else if (k == "q8_0" || k == "q8") opts.kv_type = KVType::Q8_0;
++            else if (k == "q4")   opts.kv_type = KVType::Q4;
+             else { fprintf(stderr, "Unknown --kv type: %s\n", k.c_str()); return 1; }
+         }
++        else if (a == "--reserve")              opts.reserve = (size_t)std::stoi(next()) << 20;
+         else if (a == "--no-graph")             opts.use_graph = false;
+         else if (a == "-p" || a == "--prompt")  prompt = next();
+         else if (a == "-f" || a == "--prompt-file") {
+@@ -110,6 +113,8 @@ int main(int argc, char** argv) {
+         else if (a == "-n" || a == "--max-tokens") max_tokens = std::stoi(next());
+         else if (a == "--dump-logits")          dump_logits = std::stoi(next());
+         else if (a == "--bench")                do_bench = true;
++        else if (a == "--score-out")            score_out = next();
++        else if (a == "--score-ref")            score_ref = next();
+         else if (a == "--profile")              do_profile = true;
+         else if (a == "--depth")                bench_depth = std::stoi(next());
+         else if (a == "--pp")                   bench_pp = std::stoi(next());
+@@ -132,6 +137,7 @@ int main(int argc, char** argv) {
+         return 1;
+     }
+ 
++    opts.drafter = !draft_path.empty();
+     CPM5Engine engine;
+     try {
+         if (!engine.init(model_path, opts)) {
+@@ -181,6 +187,8 @@ int main(int argc, char** argv) {
+         prompt_ids = engine.tokenizer().encode("The capital of France is", true);
+     }
+ 
++    if (!score_out.empty() || !score_ref.empty()) return engine.score(prompt_ids, score_out, score_ref) ? 0 : 1;
++
+     printf("[prompt] %zu tokens:", prompt_ids.size());
+     for (size_t i = 0; i < std::min<size_t>(prompt_ids.size(), 20); ++i) {
+         printf(" %d", prompt_ids[i]);
+diff --git a/src/server.cpp b/src/server.cpp
+index acfa175..5faf99f 100644
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -1,8 +1,24 @@
++#ifdef _WIN32
+ #ifndef WIN32_LEAN_AND_MEAN
+ #define WIN32_LEAN_AND_MEAN
+ #endif
+ #include <winsock2.h>
+ #include <ws2tcpip.h>
++#else
++#include <arpa/inet.h>
++#include <cerrno>
++#include <csignal>
++#include <netinet/in.h>
++#include <netinet/tcp.h>
++#include <sys/socket.h>
++#include <unistd.h>
++using SOCKET = int;
++constexpr SOCKET INVALID_SOCKET = -1;
++constexpr int SOCKET_ERROR = -1;
++static int closesocket(SOCKET s) { return ::close(s); }
++static int WSAGetLastError() { return errno; }
++static void WSACleanup() {}
++#endif
+ 
+ #include "server.h"
+ #include "chat_template.h"
+@@ -837,8 +853,12 @@ static void handle_completions(SOCKET sock, ServerContext& ctx, const Json& body
+ static void handle_client(SOCKET sock, ServerContext* ctx) {
+     int flag = 1;
+     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (const char*)&flag, sizeof(flag));
+-    DWORD recv_timeout_ms = 30000;
+-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&recv_timeout_ms, sizeof(recv_timeout_ms));
++#ifdef _WIN32
++    DWORD recv_timeout = 30000;
++#else
++    timeval recv_timeout{30, 0};
++#endif
++    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&recv_timeout, sizeof(recv_timeout));
+ 
+     HttpRequest req;
+     if (!read_http_request(sock, req)) {
+@@ -951,11 +971,15 @@ static void handle_client(SOCKET sock, ServerContext* ctx) {
+ } // namespace
+ 
+ int run_openai_server(CPM5Engine& engine, const ServerOptions& opts) {
++#ifdef _WIN32
+     WSADATA wsa{};
+     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+         fprintf(stderr, "[server] WSAStartup failed\n");
+         return 1;
+     }
++#else
++    std::signal(SIGPIPE, SIG_IGN);  // a client that hangs up must not end the server
++#endif
+ 
+     SOCKET listen_sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+     if (listen_sock == INVALID_SOCKET) {
+@@ -969,7 +993,7 @@ int run_openai_server(CPM5Engine& engine, const ServerOptions& opts) {
+ 
+     sockaddr_in addr{};
+     addr.sin_family = AF_INET;
+-    addr.sin_port   = htons((u_short)opts.port);
++    addr.sin_port   = htons((uint16_t)opts.port);
+     if (opts.host == "0.0.0.0" || opts.host == "*") {
+         addr.sin_addr.s_addr = INADDR_ANY;
+     } else if (inet_pton(AF_INET, opts.host.c_str(), &addr.sin_addr) != 1) {
+@@ -1023,7 +1047,7 @@ int run_openai_server(CPM5Engine& engine, const ServerOptions& opts) {
+ 
+     while (true) {
+         sockaddr_in client_addr{};
+-        int client_len = sizeof(client_addr);
++        socklen_t client_len = sizeof(client_addr);
+         SOCKET client_sock = ::accept(listen_sock, reinterpret_cast<sockaddr*>(&client_addr), &client_len);
+         if (client_sock == INVALID_SOCKET) {
+             fprintf(stderr, "[server] accept() error: %d\n", WSAGetLastError());
+diff --git a/src/weights.cu b/src/weights.cu
+index 650b1a7..79f89ae 100644
+--- a/src/weights.cu
++++ b/src/weights.cu
+@@ -1,5 +1,10 @@
++#include <cfloat>
++#include <climits>
++#include <cstring>
++#include <cmath>
+ #include "weights.h"
+ #include <algorithm>
++#include <numeric>
+ #include <chrono>
+ #include <cmath>
+ #include <thread>
+@@ -56,7 +61,15 @@ struct RawBlockQ6_K {
+     int8_t   scales[16];
+     uint16_t d;
+ };
++struct RawBlockQ5_K {
++    uint16_t d;
++    uint16_t dmin;
++    uint8_t  scales[12];
++    uint8_t  qh[32];
++    uint8_t  qs[128];
++};
+ #pragma pack(pop)
++static_assert(sizeof(RawBlockQ5_K) == 176);
+ static_assert(sizeof(RawBlockQ8_0) == 34);
+ static_assert(sizeof(RawBlockQ4_K) == 144);
+ static_assert(sizeof(RawBlockQ6_K) == 210);
+@@ -92,6 +105,85 @@ inline size_t raw_row_bytes(WType wt, int cols) {
+     }
+ }
+ 
++// The kernels read F32, Q8_0, Q4_K and Q6_K, and Q/K/gate of a layer as one matrix of one type. Other tensors are
++// stored as Q8_0: its step is at least four times finer than that of the 4 to 6-bit source.
++void dequant_row(uint32_t type, const uint8_t* src, int cols, float* out) {
++    if (type == GGML_TYPE_Q8_0) {
++        const auto* b = reinterpret_cast<const RawBlockQ8_0*>(src);
++        for (int i = 0; i < cols; ++i) out[i] = fp16_to_f32(b[i / 32].d) * (float)b[i / 32].qs[i % 32];
++    } else if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
++        for (int sb = 0; sb < cols / 256; ++sb) {
++            const uint8_t *scales, *qs, *qh = nullptr;
++            float d, dmin;
++            if (type == GGML_TYPE_Q4_K) {
++                const auto& b = reinterpret_cast<const RawBlockQ4_K*>(src)[sb];
++                d = fp16_to_f32(b.d); dmin = fp16_to_f32(b.dmin); scales = b.scales; qs = b.qs;
++            } else {
++                const auto& b = reinterpret_cast<const RawBlockQ5_K*>(src)[sb];
++                d = fp16_to_f32(b.d); dmin = fp16_to_f32(b.dmin); scales = b.scales; qs = b.qs; qh = b.qh;
++            }
++            for (int j = 0; j < 8; ++j) {   // 32 values each; two of them share the 32 bytes of a pair
++                uint8_t sc, m;
++                get_scale_min_k4(j, scales, sc, m);
++                for (int l = 0; l < 32; ++l) {
++                    int q = (qs[(j / 2) * 32 + l] >> (4 * (j & 1))) & 0xF;
++                    if (qh) q |= ((qh[l] >> j) & 1) << 4;
++                    out[sb * 256 + j * 32 + l] = d * (float)sc * (float)q - dmin * (float)m;
++                }
++            }
++        }
++    } else if (type == GGML_TYPE_Q6_K) {
++        for (int sb = 0; sb < cols / 256; ++sb) {
++            const auto& b = reinterpret_cast<const RawBlockQ6_K*>(src)[sb];
++            const float d = fp16_to_f32(b.d);
++            for (int i = 0; i < 256; ++i) {
++                const int half = i / 128, k = i % 128, l = k % 32, part = k / 32;
++                const uint8_t low = b.ql[half * 64 + (part & 1) * 32 + l];
++                const int q = ((part < 2 ? low : low >> 4) & 0xF) | (((b.qh[half * 32 + l] >> (2 * part)) & 3) << 4);
++                out[sb * 256 + i] = d * (float)b.scales[i / 16] * (float)(q - 32);
++            }
++        }
++    } else {
++        throw std::runtime_error("Cannot convert GGUF tensor type " + std::to_string(type) + " to Q8_0");
++    }
++}
++
++size_t raw_type_row_bytes(uint32_t type, int cols) {
++    if (type == GGML_TYPE_Q5_K) return (size_t)(cols / 256) * sizeof(RawBlockQ5_K);
++    return raw_row_bytes(ggml_to_wtype(type), cols);
++}
++
++template <typename Fn>
++void parallel_for_rows(int64_t total_rows, Fn&& fn);
++
++// A copy of the tensor as Q8_0, kept in `keep` for as long as the upload needs it.
++GGUFTensorInfo as_q8(const GGUFTensorInfo& ti, std::vector<uint8_t>& keep) {
++    if (ti.type == GGML_TYPE_Q8_0) return ti;
++    const int cols = (int)ti.ne[0];
++    const int64_t rows = (int64_t)ti.ne[1] * (ti.n_dims >= 3 ? (int64_t)ti.ne[2] : 1);
++    const size_t from = raw_type_row_bytes(ti.type, cols), to = raw_row_bytes(WType::Q8_0, cols);
++    keep.resize((size_t)rows * to);
++    const uint8_t* src = static_cast<const uint8_t*>(ti.data);
++    parallel_for_rows(rows, [&](int64_t r0, int64_t r1) {
++        std::vector<float> x(cols);
++        for (int64_t r = r0; r < r1; ++r) {
++            dequant_row(ti.type, src + r * from, cols, x.data());
++            auto* b = reinterpret_cast<RawBlockQ8_0*>(keep.data() + r * to);
++            for (int i = 0; i < cols; i += 32) {
++                float top = 0.f;
++                for (int j = 0; j < 32; ++j) top = std::max(top, std::fabs(x[i + j]));
++                b[i / 32].d = f32_to_fp16(top / 127.f);
++                const float d = fp16_to_f32(b[i / 32].d);
++                for (int j = 0; j < 32; ++j) b[i / 32].qs[j] = d > 0.f ? (int8_t)std::clamp(std::lround(x[i + j] / d), -127l, 127l) : 0;
++            }
++        }
++    });
++    GGUFTensorInfo q = ti;
++    q.type = GGML_TYPE_Q8_0;
++    q.data = keep.data();
++    return q;
++}
++
+ // Repack one row of raw GGUF blocks into compact 16-byte-aligned Split-SoA buffers
+ void repack_row(WType wt, const uint8_t* src_row, int cols,
+                 uint8_t* dst_qs, uint8_t* dst_qh, uint8_t* dst_scales, int64_t dst_row) {
+@@ -267,6 +359,9 @@ ModelWeights::~ModelWeights() {
+ void ModelWeights::free_all() {
+     for (void* p : allocs_) cudaFree(p);
+     allocs_.clear();
++    for (void* p : host_allocs_) cudaFreeHost(p);
++    host_allocs_.clear();
++    experts.release();
+     layers.clear();
+     total_vram_bytes = 0;
+ }
+@@ -281,6 +376,44 @@ void* ModelWeights::gpu_alloc(size_t bytes) {
+     return ptr;
+ }
+ 
++void ModelWeights::place(WeightMatrix& wm, const std::vector<uint8_t>& qs, const std::vector<uint8_t>& qh, const std::vector<uint8_t>& scales, bool lookup) {
++    auto put = [&](const std::vector<uint8_t>& from) -> void* {
++        if (from.empty()) return nullptr;
++        void* p = nullptr;
++        if (lookup) {
++            CUDA_CHECK(cudaHostAlloc(&p, from.size(), cudaHostAllocWriteCombined));
++            host_allocs_.push_back(p);
++        } else {
++            p = gpu_alloc(from.size());
++        }
++        CUDA_CHECK(cudaMemcpy(p, from.data(), from.size(), cudaMemcpyDefault));
++        return p;
++    };
++    wm.qs     = put(qs);
++    wm.qh     = put(qh);
++    wm.scales = put(scales);
++    wm.vram_bytes = lookup ? 0 : qs.size() + qh.size() + scales.size();
++}
++
++void ModelWeights::place_experts(WeightMatrix& wm, const std::vector<uint8_t>& qs, const std::vector<uint8_t>& qh, const std::vector<uint8_t>& scales, bool shared) {
++    std::vector<double> heat = heat_;
++    if (shared) heat.push_back(1.0);   // read for every token
++    wm.qs     = experts.put(qs, heat, keep_free_);
++    wm.qh     = experts.put(qh, heat, keep_free_);
++    wm.scales = experts.put(scales, heat, keep_free_);
++}
++
++void ModelWeights::sort_experts(int layer, int n) {
++    static constexpr uint16_t Heat[27][160] = {
++#include "expert_heat.inc"
++    };
++    order_.resize(n);
++    std::iota(order_.begin(), order_.end(), 0);
++    std::stable_sort(order_.begin(), order_.end(), [&](int a, int b) { return Heat[layer - 1][a] > Heat[layer - 1][b]; });
++    heat_.resize(n);
++    for (int i = 0; i < n; ++i) heat_[i] = Heat[layer - 1][order_[i]] / 1000.0;   // 16 of 160 are used, so the mean is 0.1
++}
++
+ float* ModelWeights::upload_f32(const GGUFTensorInfo& ti) {
+     if (ti.type != GGML_TYPE_F32) {
+         throw std::runtime_error("Expected F32 tensor: " + ti.name);
+@@ -293,7 +426,7 @@ float* ModelWeights::upload_f32(const GGUFTensorInfo& ti) {
+     return d_ptr;
+ }
+ 
+-WeightMatrix ModelWeights::upload_matrix_single(const GGUFTensorInfo& ti, int rows_per_exp) {
++WeightMatrix ModelWeights::upload_matrix_single(const GGUFTensorInfo& ti, int rows_per_exp, bool lookup) {
+     WType wt = ggml_to_wtype(ti.type);
+     int cols = (int)ti.ne[0];
+     int64_t rows = (int64_t)ti.ne[1] * (ti.n_dims >= 3 ? (int64_t)ti.ne[2] : 1);
+@@ -305,7 +438,8 @@ WeightMatrix ModelWeights::upload_matrix_single(const GGUFTensorInfo& ti, int ro
+     const uint8_t* base = static_cast<const uint8_t*>(ti.data);
+     parallel_for_rows(rows, [&](int64_t r0, int64_t r1) {
+         for (int64_t r = r0; r < r1; ++r) {
+-            repack_row(wt, base + r * (int64_t)rbytes, cols,
++            const int64_t from = rows_per_exp ? order_[r / rows_per_exp] * (int64_t)rows_per_exp + r % rows_per_exp : r;
++            repack_row(wt, base + from * (int64_t)rbytes, cols,
+                        h_qs.data(), h_qh.data(), h_sc.data(), r);
+         }
+     });
+@@ -315,13 +449,8 @@ WeightMatrix ModelWeights::upload_matrix_single(const GGUFTensorInfo& ti, int ro
+     wm.rows = (int)rows;
+     wm.cols = cols;
+     wm.rows_per_expert = rows_per_exp;
+-    wm.qs     = gpu_alloc(h_qs.size());
+-    wm.qh     = gpu_alloc(h_qh.size());
+-    wm.scales = gpu_alloc(h_sc.size());
+-    if (!h_qs.empty()) CUDA_CHECK(cudaMemcpy(wm.qs, h_qs.data(), h_qs.size(), cudaMemcpyHostToDevice));
+-    if (!h_qh.empty()) CUDA_CHECK(cudaMemcpy(wm.qh, h_qh.data(), h_qh.size(), cudaMemcpyHostToDevice));
+-    if (!h_sc.empty()) CUDA_CHECK(cudaMemcpy(wm.scales, h_sc.data(), h_sc.size(), cudaMemcpyHostToDevice));
+-    wm.vram_bytes = h_qs.size() + h_qh.size() + h_sc.size();
++    if (rows_per_exp > 0) place_experts(wm, h_qs, h_qh, h_sc, false);
++    else place(wm, h_qs, h_qh, h_sc, lookup);
+     return wm;
+ }
+ 
+@@ -357,13 +486,7 @@ WeightMatrix ModelWeights::upload_matrix_concat_rows(const std::vector<const GGU
+     wm.type = wt;
+     wm.rows = total_rows;
+     wm.cols = cols;
+-    wm.qs     = gpu_alloc(h_qs.size());
+-    wm.qh     = gpu_alloc(h_qh.size());
+-    wm.scales = gpu_alloc(h_sc.size());
+-    if (!h_qs.empty()) CUDA_CHECK(cudaMemcpy(wm.qs, h_qs.data(), h_qs.size(), cudaMemcpyHostToDevice));
+-    if (!h_qh.empty()) CUDA_CHECK(cudaMemcpy(wm.qh, h_qh.data(), h_qh.size(), cudaMemcpyHostToDevice));
+-    if (!h_sc.empty()) CUDA_CHECK(cudaMemcpy(wm.scales, h_sc.data(), h_sc.size(), cudaMemcpyHostToDevice));
+-    wm.vram_bytes = h_qs.size() + h_qh.size() + h_sc.size();
++    place(wm, h_qs, h_qh, h_sc);
+     return wm;
+ }
+ 
+@@ -392,13 +515,7 @@ WeightMatrix ModelWeights::upload_matrix_interleave_gu(const GGUFTensorInfo& gat
+     wm.type = wt;
+     wm.rows = ff * 2;
+     wm.cols = cols;
+-    wm.qs     = gpu_alloc(h_qs.size());
+-    wm.qh     = gpu_alloc(h_qh.size());
+-    wm.scales = gpu_alloc(h_sc.size());
+-    if (!h_qs.empty()) CUDA_CHECK(cudaMemcpy(wm.qs, h_qs.data(), h_qs.size(), cudaMemcpyHostToDevice));
+-    if (!h_qh.empty()) CUDA_CHECK(cudaMemcpy(wm.qh, h_qh.data(), h_qh.size(), cudaMemcpyHostToDevice));
+-    if (!h_sc.empty()) CUDA_CHECK(cudaMemcpy(wm.scales, h_sc.data(), h_sc.size(), cudaMemcpyHostToDevice));
+-    wm.vram_bytes = h_qs.size() + h_qh.size() + h_sc.size();
++    place(wm, h_qs, h_qh, h_sc);
+     return wm;
+ }
+ 
+@@ -423,8 +540,9 @@ WeightMatrix ModelWeights::upload_moe_gu_with_shared(
+         for (int64_t idx = idx0; idx < idx1; ++idx) {
+             int64_t e = idx / ff;
+             int64_t r = idx % ff;
+-            const uint8_t* g_ptr = (e < n_routed) ? (ge_base + idx * (int64_t)rbytes) : (gs_base + r * (int64_t)rbytes);
+-            const uint8_t* u_ptr = (e < n_routed) ? (ue_base + idx * (int64_t)rbytes) : (us_base + r * (int64_t)rbytes);
++            const int64_t from = e < n_routed ? order_[e] * (int64_t)ff + r : 0;
++            const uint8_t* g_ptr = (e < n_routed) ? (ge_base + from * (int64_t)rbytes) : (gs_base + r * (int64_t)rbytes);
++            const uint8_t* u_ptr = (e < n_routed) ? (ue_base + from * (int64_t)rbytes) : (us_base + r * (int64_t)rbytes);
+             int64_t dst_g = e * (ff * 2) + 2 * r + 0;
+             int64_t dst_u = e * (ff * 2) + 2 * r + 1;
+             repack_row(wt, g_ptr, hidden, h_qs.data(), h_qh.data(), h_sc.data(), dst_g);
+@@ -437,13 +555,7 @@ WeightMatrix ModelWeights::upload_moe_gu_with_shared(
+     wm.rows = (int)total_rows;
+     wm.cols = hidden;
+     wm.rows_per_expert = ff * 2;
+-    wm.qs     = gpu_alloc(h_qs.size());
+-    wm.qh     = gpu_alloc(h_qh.size());
+-    wm.scales = gpu_alloc(h_sc.size());
+-    if (!h_qs.empty()) CUDA_CHECK(cudaMemcpy(wm.qs, h_qs.data(), h_qs.size(), cudaMemcpyHostToDevice));
+-    if (!h_qh.empty()) CUDA_CHECK(cudaMemcpy(wm.qh, h_qh.data(), h_qh.size(), cudaMemcpyHostToDevice));
+-    if (!h_sc.empty()) CUDA_CHECK(cudaMemcpy(wm.scales, h_sc.data(), h_sc.size(), cudaMemcpyHostToDevice));
+-    wm.vram_bytes = h_qs.size() + h_qh.size() + h_sc.size();
++    place_experts(wm, h_qs, h_qh, h_sc, true);
+     return wm;
+ }
+ 
+@@ -465,7 +577,7 @@ WeightMatrix ModelWeights::upload_moe_down_with_shared(
+         for (int64_t idx = idx0; idx < idx1; ++idx) {
+             int64_t e = idx / hidden;
+             int64_t r = idx % hidden;
+-            const uint8_t* src = (e < n_routed) ? (de_base + idx * (int64_t)rbytes) : (ds_base + r * (int64_t)rbytes);
++            const uint8_t* src = (e < n_routed) ? (de_base + (order_[e] * (int64_t)hidden + r) * (int64_t)rbytes) : (ds_base + r * (int64_t)rbytes);
+             repack_row(wt, src, ff, h_qs.data(), h_qh.data(), h_sc.data(), idx);
+         }
+     });
+@@ -475,21 +587,17 @@ WeightMatrix ModelWeights::upload_moe_down_with_shared(
+     wm.rows = (int)total_rows;
+     wm.cols = ff;
+     wm.rows_per_expert = hidden;
+-    wm.qs     = gpu_alloc(h_qs.size());
+-    wm.qh     = gpu_alloc(h_qh.size());
+-    wm.scales = gpu_alloc(h_sc.size());
+-    if (!h_qs.empty()) CUDA_CHECK(cudaMemcpy(wm.qs, h_qs.data(), h_qs.size(), cudaMemcpyHostToDevice));
+-    if (!h_qh.empty()) CUDA_CHECK(cudaMemcpy(wm.qh, h_qh.data(), h_qh.size(), cudaMemcpyHostToDevice));
+-    if (!h_sc.empty()) CUDA_CHECK(cudaMemcpy(wm.scales, h_sc.data(), h_sc.size(), cudaMemcpyHostToDevice));
+-    wm.vram_bytes = h_qs.size() + h_qh.size() + h_sc.size();
++    place_experts(wm, h_qs, h_qh, h_sc, true);
+     return wm;
+ }
+ 
+-bool ModelWeights::load_from_gguf(const GGUFFile& gguf, const ModelConfig& cfg) {
++bool ModelWeights::load_from_gguf(const GGUFFile& gguf, const ModelConfig& cfg, size_t keep_free) {
+     auto t0 = std::chrono::steady_clock::now();
+     free_all();
++    keep_free_ = keep_free;
+ 
+-    tok_embd    = upload_matrix_single(gguf.require_tensor("token_embd.weight"));
++    // A token reads one row of the embedding: in RAM it costs nothing. As the output head too it has to stay on the card.
++    tok_embd    = upload_matrix_single(gguf.require_tensor("token_embd.weight"), 0, gguf.find_tensor("output.weight") != nullptr);
+     output_norm = upload_f32(gguf.require_tensor("output_norm.weight"));
+     if (auto* out_ti = gguf.find_tensor("output.weight")) {
+         lm_head = upload_matrix_single(*out_ti);
+@@ -497,61 +605,91 @@ bool ModelWeights::load_from_gguf(const GGUFFile& gguf, const ModelConfig& cfg)
+         lm_head = tok_embd;
+     }
+ 
++    // Q5_K has no kernel of its own.
++    std::vector<uint8_t> keep[10];
++    int n_keep = 0;
++    auto matrix = [&](const std::string& name) {
++        const auto& ti = gguf.require_tensor(name);
++        return ti.type == GGML_TYPE_Q5_K ? as_q8(ti, keep[n_keep++]) : ti;
++    };
++
+     layers.resize(cfg.n_layers);
+     for (int il = 0; il < cfg.n_layers; ++il) {
+         auto& lw = layers[il];
++        n_keep = 0;
+         std::string p = "blk." + std::to_string(il) + ".";
+ 
+         lw.attn_norm = upload_f32(gguf.require_tensor(p + "attn_norm.weight"));
+-        lw.w_qkg = upload_matrix_concat_rows({
+-            &gguf.require_tensor(p + "attn_q.weight"),
+-            &gguf.require_tensor(p + "attn_k.weight"),
+-            &gguf.require_tensor(p + "attn_gate.weight"),
+-        });
+-        lw.w_v      = upload_matrix_single(gguf.require_tensor(p + "attn_v.weight"));
+-        lw.w_o      = upload_matrix_single(gguf.require_tensor(p + "attn_output.weight"));
++        GGUFTensorInfo q = gguf.require_tensor(p + "attn_q.weight"), k = gguf.require_tensor(p + "attn_k.weight"), g = gguf.require_tensor(p + "attn_gate.weight");
++        if (q.type != k.type || q.type != g.type || q.type == GGML_TYPE_Q5_K) {
++            q = as_q8(q, keep[n_keep++]);
++            k = as_q8(k, keep[n_keep++]);
++            g = as_q8(g, keep[n_keep++]);
++        }
++        lw.w_qkg = upload_matrix_concat_rows({&q, &k, &g});
++        lw.w_v      = upload_matrix_single(matrix(p + "attn_v.weight"));
++        lw.w_o      = upload_matrix_single(matrix(p + "attn_output.weight"));
+         lw.ffn_norm = upload_f32(gguf.require_tensor(p + "ffn_norm.weight"));
+ 
+         if (il < cfg.n_dense_layers) {
+             lw.is_moe = false;
+             lw.w_dense_gu   = upload_matrix_interleave_gu(
+-                gguf.require_tensor(p + "ffn_gate.weight"),
+-                gguf.require_tensor(p + "ffn_up.weight"));
+-            lw.w_dense_down = upload_matrix_single(gguf.require_tensor(p + "ffn_down.weight"));
++                matrix(p + "ffn_gate.weight"),
++                matrix(p + "ffn_up.weight"));
++            lw.w_dense_down = upload_matrix_single(matrix(p + "ffn_down.weight"));
+         } else {
+             lw.is_moe = true;
+-            lw.router_w = upload_f32(gguf.require_tensor(p + "ffn_gate_inp.weight"));
+-            lw.router_b = upload_f32(gguf.require_tensor(p + "exp_probs_b.bias"));
+-
+-            const auto& ge = gguf.require_tensor(p + "ffn_gate_exps.weight");
+-            const auto& ue = gguf.require_tensor(p + "ffn_up_exps.weight");
+-            const auto& de = gguf.require_tensor(p + "ffn_down_exps.weight");
+-            const auto& gs = gguf.require_tensor(p + "ffn_gate_shexp.weight");
+-            const auto& us = gguf.require_tensor(p + "ffn_up_shexp.weight");
+-            const auto& ds = gguf.require_tensor(p + "ffn_down_shexp.weight");
+-
+-            if (ge.type == ue.type && ge.type == gs.type && ge.type == us.type && de.type == ds.type) {
+-                lw.moe_fused_gu = true;
+-                lw.w_moe_gu   = upload_moe_gu_with_shared(ge, ue, gs, us, cfg.n_experts, cfg.moe_ff, cfg.hidden_size);
+-                lw.w_moe_down = upload_moe_down_with_shared(de, ds, cfg.n_experts, cfg.hidden_size, cfg.moe_ff);
+-            } else {
+-                // Mixed quant (e.g. bartowski Q6_K where gate_exps=Q6_K, up_exps=Q8_0, shexp=Q8_0)
+-                lw.moe_fused_gu = false;
+-                lw.w_moe_gate = upload_matrix_single(ge, cfg.moe_ff);
+-                lw.w_moe_up   = upload_matrix_single(ue, cfg.moe_ff);
+-                lw.w_moe_down = (de.type == ds.type)
+-                    ? upload_moe_down_with_shared(de, ds, cfg.n_experts, cfg.hidden_size, cfg.moe_ff)
+-                    : upload_matrix_single(de, cfg.hidden_size);
+-                lw.w_sh_gu   = upload_matrix_interleave_gu(gs, us);
+-                lw.w_sh_down = (de.type == ds.type) ? WeightMatrix{} : upload_matrix_single(ds);
+-            }
++            sort_experts(il, cfg.n_experts);
++            auto sorted = [&](const char* name, int width) {
++                const auto& ti = gguf.require_tensor(p + name);
++                if (ti.type != GGML_TYPE_F32) throw std::runtime_error("Expected F32 tensor: " + ti.name);
++                std::vector<float> x((size_t)cfg.n_experts * width);
++                for (int e = 0; e < cfg.n_experts; ++e) std::memcpy(&x[(size_t)e * width], static_cast<const float*>(ti.data) + (size_t)order_[e] * width, width * sizeof(float));
++                float* dst = static_cast<float*>(gpu_alloc(x.size() * sizeof(float)));
++                CUDA_CHECK(cudaMemcpy(dst, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice));
++                return dst;
++            };
++            lw.router_w = sorted("ffn_gate_inp.weight", cfg.hidden_size);
++            lw.router_b = sorted("exp_probs_b.bias", 1);
++        }
++    }
++
++    // The experts come last: whatever the rest leaves of the card is theirs.
++    for (int il = cfg.n_dense_layers; il < cfg.n_layers; ++il) {
++        auto& lw = layers[il];
++        n_keep = 0;
++        std::string p = "blk." + std::to_string(il) + ".";
++        sort_experts(il, cfg.n_experts);
++        const auto& ge = matrix(p + "ffn_gate_exps.weight");
++        const auto& ue = matrix(p + "ffn_up_exps.weight");
++        const auto& de = matrix(p + "ffn_down_exps.weight");
++        const auto& gs = matrix(p + "ffn_gate_shexp.weight");
++        const auto& us = matrix(p + "ffn_up_shexp.weight");
++        const auto& ds = matrix(p + "ffn_down_shexp.weight");
++
++        if (ge.type == ue.type && ge.type == gs.type && ge.type == us.type && de.type == ds.type) {
++            lw.moe_fused_gu = true;
++            lw.w_moe_gu   = upload_moe_gu_with_shared(ge, ue, gs, us, cfg.n_experts, cfg.moe_ff, cfg.hidden_size);
++            lw.w_moe_down = upload_moe_down_with_shared(de, ds, cfg.n_experts, cfg.hidden_size, cfg.moe_ff);
++        } else {
++            // Mixed quant (e.g. bartowski Q6_K where gate_exps=Q6_K, up_exps=Q8_0, shexp=Q8_0)
++            lw.moe_fused_gu = false;
++            lw.w_moe_gate = upload_matrix_single(ge, cfg.moe_ff);
++            lw.w_moe_up   = upload_matrix_single(ue, cfg.moe_ff);
++            lw.w_moe_down = (de.type == ds.type)
++                ? upload_moe_down_with_shared(de, ds, cfg.n_experts, cfg.hidden_size, cfg.moe_ff)
++                : upload_matrix_single(de, cfg.hidden_size);
++            lw.w_sh_gu   = upload_matrix_interleave_gu(gs, us);
++            lw.w_sh_down = (de.type == ds.type) ? WeightMatrix{} : upload_matrix_single(ds);
+         }
+     }
+ 
++    experts.settle();
++
+     auto t1 = std::chrono::steady_clock::now();
+     double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+-    printf("[weights] Loaded & repacked %d layers in %.2f s (%.2f MiB VRAM)\n",
+-           cfg.n_layers, ms / 1000.0, (double)total_vram_bytes / (1024.0 * 1024.0));
++    printf("[weights] Loaded & repacked %d layers in %.2f s (%.2f MiB VRAM, %.2f MiB of experts in RAM)\n",
++           cfg.n_layers, ms / 1000.0, (double)(total_vram_bytes + experts.card_bytes()) / (1024.0 * 1024.0), (double)experts.ram_bytes() / (1024.0 * 1024.0));
+     return true;
+ }
+ 
+diff --git a/src/weights.h b/src/weights.h
+index 6644b9c..b6a6aa1 100644
+--- a/src/weights.h
++++ b/src/weights.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "common.h"
++#include "elastic.h"
+ #include "gguf.h"
+ #include <vector>
+ 
+@@ -60,7 +61,10 @@ public:
+     ModelWeights(const ModelWeights&) = delete;
+     ModelWeights& operator=(const ModelWeights&) = delete;
+ 
+-    bool load_from_gguf(const GGUFFile& gguf, const ModelConfig& cfg);
++    // Experts that would leave less than keep_free bytes of the card go to RAM.
++    bool load_from_gguf(const GGUFFile& gguf, const ModelConfig& cfg, size_t keep_free);
++
++    ExpertMemory experts;
+     void free_all();
+ 
+     WeightMatrix tok_embd;
+@@ -72,9 +76,16 @@ public:
+ 
+ private:
+     std::vector<void*> allocs_;
++    std::vector<void*> host_allocs_;
++    size_t keep_free_ = 0;
++    std::vector<int>    order_;   // of the layer that is loading: which expert of the file comes as number i, busiest first
++    std::vector<double> heat_;    // and how often it is used
+     void* gpu_alloc(size_t bytes);
++    void  place(WeightMatrix& wm, const std::vector<uint8_t>& qs, const std::vector<uint8_t>& qh, const std::vector<uint8_t>& scales, bool lookup = false);
++    void  place_experts(WeightMatrix& wm, const std::vector<uint8_t>& qs, const std::vector<uint8_t>& qh, const std::vector<uint8_t>& scales, bool shared);
++    void  sort_experts(int layer, int n);
+     float* upload_f32(const GGUFTensorInfo& ti);
+-    WeightMatrix upload_matrix_single(const GGUFTensorInfo& ti, int rows_per_exp = 0);
++    WeightMatrix upload_matrix_single(const GGUFTensorInfo& ti, int rows_per_exp = 0, bool lookup = false);
+     WeightMatrix upload_matrix_concat_rows(const std::vector<const GGUFTensorInfo*>& tis);
+     WeightMatrix upload_matrix_interleave_gu(const GGUFTensorInfo& gate_ti, const GGUFTensorInfo& up_ti);
+     WeightMatrix upload_moe_gu_with_shared(const GGUFTensorInfo& gate_exps, const GGUFTensorInfo& up_exps,

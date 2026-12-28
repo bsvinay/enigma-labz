@@ -1,0 +1,523 @@
+diff --git a/docs/models/minicpm5.md b/docs/models/minicpm5.md
+index 5de9f2c..dac074a 100644
+--- a/docs/models/minicpm5.md
++++ b/docs/models/minicpm5.md
+@@ -25,11 +25,11 @@ Layer 0 has a dense SwiGLU. Layers 1 through 27 each have 160 routed experts and
+ ## Memory
+ 
+ Use [`--gpu-plan`](../configuration/gpus.md#what-fits-the-plans-memory-section) to estimate the largest context for FP16 and INT8 KV.
+-The loader reserves the full requested context, including five additional KV layers when DSpark is active.
+-The GPU holds as many routed experts as fit beside that context, with a minimum of one per routed layer. An explicit `--expert-cache` is divided across the 27 routed layers. RAM holds the remaining experts when space permits. A shorter context can therefore reduce RAM use while GPU memory stays nearly full. The server reports weight placement and KV separately. Neither line measures process memory.
++A context above 8,192 tokens starts with KV for 8,192, including five additional KV layers when DSpark is active. The KV grows with the conversation in place of routed experts, and a shorter conversation gives the memory back to them.
++The loader refuses a context whose full KV does not fit beside one routed expert per layer. An explicit `--expert-cache` is divided across the 27 routed layers. RAM holds the remaining experts when space permits. With enough RAM for all routed experts, the GPU holds copies of them. An explicit `--expert-cache` allocates the full KV at startup. The server reports weight placement and KV separately. Neither line measures process memory.
+ The plan assumes the host can pin the lookup tables. If pinning fails, the loader checks the context again with those tables in VRAM.
+ 
+-Set `--max-context` in tokens (up to 524288, subject to VRAM) and choose `--kv fp16` or experimental `--kv int8`. The engine allocates the entire cache at startup. See [cache precision](../precision/minicpm5.md).
++Set `--max-context` in tokens (up to 524288, subject to VRAM) and choose `--kv fp16` or experimental `--kv int8`. See [cache precision](../precision/minicpm5.md).
+ 
+ ## Drafting
+ 
+diff --git a/src/models/minicpm5/adapter.cpp b/src/models/minicpm5/adapter.cpp
+index 8428fa5..ed961de 100644
+--- a/src/models/minicpm5/adapter.cpp
++++ b/src/models/minicpm5/adapter.cpp
+@@ -105,6 +105,10 @@ Result Session::prefill_chunk(const model::PrefillRequest& r) try {
+     if (r.n_images) return error("text only");
+     if (auto result = validate(r.pos, r.tokens, r.n_tokens); !result.ok()) return result;
+     reset_prefix((int) r.pos);
++    // The whole prompt at once: experts move one time, and one without room is refused before it is read.
++    const int64_t end = std::min<int64_t>(m.capacity, r.pos + std::max(r.n_tokens, r.total_tokens));
++    m.trim(end);
++    if (auto result = m.back(end); !result.ok()) return result;
+     for (int i = 0; i < r.n_tokens;) {
+         if (r.stop && r.stop()) return {};
+         const int n = std::min(Window, r.n_tokens - i);
+@@ -122,6 +126,7 @@ Result Session::decode_window(const model::DecodeRequest& r) try {
+     if (auto result = validate(r.pos, r.tokens, n); !result.ok()) return result;
+     const int len = r.history ? r.history_len : 0;
+     if (len < 0 || len > Sizing::history_width(m.capacity)) return error("invalid history length");
++    if (auto result = m.back(r.pos + n); !result.ok()) return result;
+     reset_prefix((int) r.pos);
+     m.forward(r.tokens, n, (int) r.pos, true);
+     valid = (int) r.pos + n;
+diff --git a/src/models/minicpm5/forward.cpp b/src/models/minicpm5/forward.cpp
+index 9b4cac7..0cdaf96 100644
+--- a/src/models/minicpm5/forward.cpp
++++ b/src/models/minicpm5/forward.cpp
+@@ -242,7 +242,8 @@ Result Session::draft_begin(int32_t anchor, int64_t pos, int n) try {
+         anchor < 0 || anchor >= Vocab) return error("invalid DSpark block");
+     valid = (int) pos;
+     n = std::min(n, m.capacity - valid - 1);
+-    if (!n) return {Status::NotImplemented, "no room for drafts"};
++    // The drafter writes its whole block past the prefix, whatever it was asked for.
++    if (!n || !m.back(std::min<int64_t>(m.capacity, pos + Block)).ok()) return {Status::NotImplemented, "no room for drafts"};
+     m.propose(anchor, valid, n);
+     return {};
+ } catch (const std::exception& e) { return error(e.what()); }
+diff --git a/src/models/minicpm5/memory_plan.cpp b/src/models/minicpm5/memory_plan.cpp
+index e5fbfe4..0e159f9 100644
+--- a/src/models/minicpm5/memory_plan.cpp
++++ b/src/models/minicpm5/memory_plan.cpp
+@@ -26,8 +26,13 @@ void Sizing::size_card(model::CardMemory& c, int64_t ctx, bool int8) const {
+     c.workspace = scratch + cuda_malloc_bytes(history_count(ctx) * sizeof(int32_t)) +
+                   cuda_malloc_bytes(partial_floats(ctx) * sizeof(float));
+     c.kv_per_token = 2 * layers * (cache_data_bytes(1, int8) + cache_scale_bytes(1, int8));
+-    c.kv = c.kv_full = 2 * layers * (cuda_malloc_bytes(cache_data_bytes(ctx, int8)) +
+-                                    cuda_malloc_bytes(cache_scale_bytes(ctx, int8)));
++    const auto caches = [&](int64_t backed) {
++        const uint64_t data = cache_data_bytes(backed, int8);
++        return 2 * layers * ((elastic(ctx) ? core::kv_pages(data, granule) : cuda_malloc_bytes(data)) +
++                             cuda_malloc_bytes(cache_scale_bytes(ctx, int8)));
++    };
++    c.kv_full = caches(ctx);
++    c.kv = elastic(ctx) ? caches(KvStep) : c.kv_full;
+     c.runtime = core::pin_mapping_bytes(pinned);
+ }
+ 
+@@ -35,7 +40,8 @@ std::string StartPlan::refusal(int64_t ctx, bool int8, uint64_t free) const {
+     const auto fits = [&](int64_t n) {
+         model::CardMemory card;
+         size.size_card(card, n, int8);
+-        return card.used() + minimum + (unified ? size.pinned : 0) <= free;
++        // The window must fit once it is full: the least tier is all that can stay beside it.
++        return card.used() - card.kv + card.kv_full + minimum + (unified ? size.pinned : 0) <= free;
+     };
+     if (ctx > 0 && ctx <= MaxContext && fits(ctx)) return {};
+     const auto limit = model::largest_context(1, MaxContext, 1, fits);
+@@ -44,16 +50,29 @@ std::string StartPlan::refusal(int64_t ctx, bool int8, uint64_t free) const {
+                   : " cannot fit even one token with the weights and minimum expert tier");
+ }
+ 
++// Where the growth of the cache comes from. With RAM for every expert the card holds copies, whose tail the tier lends.
++// Else it holds homes, which stay, so they are sized beside the full window and the copies past them give way.
++void StartPlan::share_growth(int64_t ctx, bool int8, uint64_t free) {
++    if (!size.elastic(ctx)) return;
++    model::CardMemory card;
++    size.size_card(card, ctx, int8);
++    reserve.homes += card.kv_full - card.kv;
++    reserve.beside_homes = TierRoom;
++    // A tier of copies needs a slot for each of a token's experts. Near the largest window homes do with fewer.
++    constexpr uint64_t slot = (Layers - 1) * ((Blob + 255) / 256 * 256);
++    spec.keep_homes = free < card.used() + minimum + 2 * Used * slot;
++}
++
+ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) try {
+     if (ask.cards.size() != 1 || !ask.file) {
+         p.reason = "minicpm5: expected one card and one native pack";
+         return;
+     }
+-    const auto& plan = ask.reads->get<StartPlan>([&](StartPlan& out) {
++    StartPlan plan = ask.reads->get<StartPlan>([&](StartPlan& out) {
+         const core::OnDevice on(ask.cards.front().device);
+         out = Model::measure(ask.req, *ask.file);
+     });
+-    const auto& spec = plan.spec;
++    auto& spec = plan.spec;
+     const auto& room = ask.cards.front();
+     p.kv = ask.kv.empty() ? model::kv_default(cache_formats()) : ask.kv;
+     if (!model::kv_accepts(cache_formats(), p.kv)) {
+@@ -80,6 +99,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) try {
+     plan.size.size_card(c, std::clamp<int64_t>(p.context, 1, MaxContext), int8);
+     if (plan.unified) c.runtime += p.host.pinned;
+     p.why = plan.refusal(p.context, int8, c.free);
++    plan.share_growth(std::clamp<int64_t>(p.context, 1, MaxContext), int8, c.free);
+ 
+     model::TierAsk t;
+     for (const auto& layer : spec.layers) t.blob.push_back(layer.blob_bytes);
+@@ -91,6 +111,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) try {
+     t.resident_budget = spec.resident_budget;
+     t.diag_tier_ram = spec.diag_tier_ram;
+     t.homes = plan.reserve.homes;
++    t.beside_homes = plan.reserve.beside_homes;
+     t.modules = plan.reserve.modules;
+     t.vram_floor = c.reserve;
+     if (spec.expert_cache > 0) t.cap = spec.expert_cache / spec.n_layers;
+diff --git a/src/models/minicpm5/memory_plan.hpp b/src/models/minicpm5/memory_plan.hpp
+index 46695a4..35cbadc 100644
+--- a/src/models/minicpm5/memory_plan.hpp
++++ b/src/models/minicpm5/memory_plan.hpp
+@@ -10,6 +10,8 @@ struct Sizing {
+     uint64_t weights = 0, scratch = 0, pinned = sizeof(Staging);
+     size_t split_floats = 0;
+     int layers = 0, rows = 0;
++    uint64_t granule = 0;  // A page of a cache that grows in place of experts. 0: every cache is backed at start.
++    bool elastic(int64_t ctx) const { return granule && ctx > KvStep; }
+     static int64_t history_width(int64_t ctx);
+     size_t history_count(int64_t ctx) const { return size_t(rows) * history_width(ctx); }
+     size_t partial_floats(int64_t ctx) const;
+@@ -23,6 +25,7 @@ struct StartPlan {
+     uint64_t minimum = 0;
+     bool unified = false;
+     std::string refusal(int64_t ctx, bool int8, uint64_t free) const;
++    void share_growth(int64_t ctx, bool int8, uint64_t free);
+ };
+ 
+ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out);
+diff --git a/src/models/minicpm5/model.cpp b/src/models/minicpm5/model.cpp
+index d1786f7..0524685 100644
+--- a/src/models/minicpm5/model.cpp
++++ b/src/models/minicpm5/model.cpp
+@@ -6,6 +6,7 @@
+ #include "basalt/core/gpu_mem_info.hpp"
+ #include "basalt/core/load_progress.hpp"
+ #include "basalt/core/device_take.hpp"
++#include "basalt/core/vmm.hpp"
+ #include "basalt/kernels/gqa_attn.hpp"
+ #include "basalt/kernels/logprobs.hpp"
+ #include "basalt/platform/file.hpp"
+@@ -88,7 +89,8 @@ StartPlan Model::measure(const model::LoadRequest& r, const core::ModelFile& fil
+     spec.pool_affinity = r.pool_affinity;
+     spec.pool_affinity_given = r.pool_affinity_given;
+     spec.expert_profile = r.expert_profile;
+-    spec.keep_homes = true;  // The full KV and prompt workspace are allocated before the tier opens.
++    spec.keep_homes = true;  // Unless the KV grows later (share_growth), nothing asks the tier for its memory.
++    spec.lend_segment = TierSegment;
+     spec.claims_per_row = 128;
+     spec.victim_half_life = 256;
+     spec.admit_margin = 2;
+@@ -309,6 +311,9 @@ Sizing Model::layout(const model::LoadRequest& r, const core::ModelFile& file, c
+     size.layers = cache_layers();
+     size.rows = verify_rows;
+     size.split_floats = workspace.partial_floats;
++    // A tier of a fixed size has nothing to give, and with one memory for both the experts gain nothing by a late cache.
++    if (!r.diag_tier_frozen && r.expert_cache <= 0 && r.diag_tier_vram < 0 && !core::current_device_unified_memory() &&
++        core::vmm::supported()) size.granule = core::vmm::granularity();
+     return size;
+ }
+ 
+@@ -317,17 +322,32 @@ void Model::allocate_context(const Sizing& size) {
+     workspace.partial_floats = size.partial_floats(capacity);
+     workspace.partial = alloc<float>(workspace.partial_floats);
+     check(cudaMemsetAsync(workspace.tickets, 0, workspace.tickets_n * sizeof(int32_t), stream));
++    const bool elastic = size.elastic(capacity);
++    std::string err;
++    // One page a mapping, so that a long prompt read in one growth can be given back by the step.
++    if (elastic && !kv_pool.open_reservoir(err)) throw std::runtime_error(err);
++    auto cells = [&]() -> void* {
++        if (!elastic) return take(data_bytes(capacity));
++        void* p = kv.add(data_bytes(1), capacity, err);
++        if (!p) throw std::runtime_error(err);
++        return p;
++    };
+     for (int i = 0; i < size.layers; ++i) {
+         Layer& l = i < Layers ? layers[i] : draft->layers[i - Layers];
++        void* k = cells();
++        void* v = cells();
+         if (int8_kv) {
+-            const auto bytes = data_bytes(capacity), scales = scale_bytes(capacity) / sizeof(uint16_t);
+-            l.q8 = {alloc<int8_t>(bytes), alloc<int8_t>(bytes), alloc<uint16_t>(scales), alloc<uint16_t>(scales)};
++            const auto scales = scale_bytes(capacity) / sizeof(uint16_t);
++            l.q8 = {static_cast<int8_t*>(k), static_cast<int8_t*>(v), alloc<uint16_t>(scales), alloc<uint16_t>(scales)};
+         } else {
+-            const auto values = data_bytes(capacity) / sizeof(uint16_t);
+-            l.keys = alloc<uint16_t>(values);
+-            l.values = alloc<uint16_t>(values);
++            l.keys = static_cast<uint16_t*>(k);
++            l.values = static_cast<uint16_t*>(v);
+         }
+     }
++    if (!elastic) return;
++    kv_pool.pool.set_budget(kv.pages_growth(capacity));
++    bool refused = false;
++    if (!kv.back(KvStep, kv_pool, stream, refused, err)) throw std::runtime_error(err);
+ }
+ 
+ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&) try {
+@@ -355,7 +375,8 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
+         if (auto why = plan.refusal(capacity, int8_kv, free); !why.empty()) return {Status::Refused, why};
+     }
+     allocate_context(plan.size);
+-    core::LoadProgress::kv(core::LoadProgress::cuda(device), cache_bytes(capacity), capacity);
++    core::LoadProgress::kv(core::LoadProgress::cuda(device), kv_bytes(), capacity);
++    plan.share_growth(capacity, int8_kv, free);
+     plan.spec.fd = fd;
+     tier = std::make_unique<core::ExpertTier>(std::move(plan.spec));
+     // The tier reads free memory after the mapped tables and any VRAM fallback are allocated.
+diff --git a/src/models/minicpm5/model.hpp b/src/models/minicpm5/model.hpp
+index 3e9cb64..712b646 100644
+--- a/src/models/minicpm5/model.hpp
++++ b/src/models/minicpm5/model.hpp
+@@ -3,6 +3,7 @@
+ #include "basalt/core/expert_tier.hpp"
+ #include "basalt/core/head_draws.hpp"
+ #include "basalt/core/mapped_table.hpp"
++#include "basalt/core/pooled_kv.hpp"
+ #include "basalt/core/tier_reports.hpp"
+ #include "basalt/kernels/gqa_attn.hpp"
+ #include "basalt/kernels/window_gemm.hpp"
+@@ -32,6 +33,14 @@ inline Result error(const std::string& msg) { return {Status::Error, "minicpm5:
+ 
+ inline model::KvFormats cache_formats() { return {{"fp16"}, {"int8", true}}; }
+ 
++// The cells a longer window backs at start, and the step it grows and shrinks by: whole 2 MiB pages in either format, and
++// whole attention chunks, so no kernel reads past a border.
++constexpr int64_t KvStep = 8192;
++// Kept free beside the cache and the experts while experts can still give way: kernel modules and the sampler's buffers.
++constexpr uint64_t TierRoom = 128ull << 20;
++// The least a tier of copies gives up: about half of what one INT8 step takes.
++constexpr uint64_t TierSegment = 64ull << 20;
++
+ constexpr size_t cache_data_bytes(size_t n, bool int8) { return n * KV * (int8 ? 1 : sizeof(uint16_t)); }
+ constexpr size_t cache_scale_bytes(size_t n, bool int8) { return int8 ? kernels::kv_scale_bytes(n * KV, false) : 0; }
+ 
+@@ -97,6 +106,15 @@ public:
+     const Layer& layer(size_t i) const { return i < Layers ? layers[i] : draft->layers[i - Layers]; }
+     int cache_layers() const { return Layers + (draft ? Stages : 0); }
+     size_t cache_bytes(size_t n) const { return 2 * cache_layers() * (data_bytes(n) + scale_bytes(n)); }
++    int64_t backed() const { return kv.empty() ? capacity : kv.backed(); }
++    // The device bytes the cache takes now. Its INT8 scales cover the whole window: a page of them serves 262,144 cells.
++    uint64_t kv_bytes() const {
++        return kv.empty() ? cache_bytes(capacity) : kv.backing() + 2 * cache_layers() * scale_bytes(capacity);
++    }
++    uint64_t kv_room() const { return kv.growth(capacity); }
++    // Between windows only: both may move experts, whose addresses a running window holds.
++    Result back(int64_t cells);
++    void trim(int64_t cells);
+     std::unique_ptr<DSpark> draft;
+     void propose(int anchor, int pos, int n);
+     void forward(const int32_t* tokens, int n, int pos, bool head);
+@@ -116,11 +134,14 @@ public:
+     int32_t *history = nullptr, *pick = nullptr;
+ private:
+     void allocate_context(const Sizing&);
++    void reopen_tier();
+     Sizing layout(const model::LoadRequest&, const core::ModelFile&, core::LoadPlan*);
+     template<int N> void routed(int layer, int n, Groups<N>* plans);
+     template<int N> void tiles(int bank, int n, const Groups<N>& plan);
+     model::ModelDesc desc_ = description();
+     std::vector<void*> owned;
++    core::SharedKvPool kv_pool;  // Outlives the pages the caches took from it.
++    core::PooledKv kv;           // Empty when the start backs the whole window.
+     uint64_t pack_identity = 0;
+     int fd = -1;
+     std::array<Layer, Layers> layers{};
+@@ -154,7 +175,9 @@ public:
+     size_t cells_bytes(int64_t positions) const override {
+         return m.cache_bytes(positions);
+     }
+-    std::vector<CardKv> kv_by_card() const override { return {{m.device, cells_bytes(m.capacity)}}; }
++    std::vector<CardKv> kv_by_card() const override { return {{m.device, m.kv_bytes()}}; }
++    Result kv_back(int64_t positions) override;
++    void kv_trim(int64_t positions) override;
+     Result save_cells(std::vector<core::ConversationKv>&, int64_t) override;
+     Result restore_cells(const std::vector<core::ConversationKv>&, int64_t) override;
+     Result set_logit_bias(const float*) override;
+@@ -167,7 +190,7 @@ public:
+     bool expert_map(int64_t& n, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
+         return core::tier_map(tiers, n, homes, routed);
+     }
+-    std::string info_words() const override { return core::tier_info_words(tiers, m.int8_kv ? "kv=int8" : "kv=fp16"); }
++    std::string info_words() const override;
+ private:
+     Model& m;
+     core::ExpertTier* tiers[1];
+diff --git a/src/models/minicpm5/state.cpp b/src/models/minicpm5/state.cpp
+index abe9f31..a4a07fa 100644
+--- a/src/models/minicpm5/state.cpp
++++ b/src/models/minicpm5/state.cpp
+@@ -1,7 +1,11 @@
+ #include "model.hpp"
+ #include "basalt/core/conversation_cache.hpp"
++#include "basalt/core/device.hpp"
+ #include "basalt/core/device_copy.hpp"
++#include "basalt/core/elastic_kv.hpp"
++#include "basalt/core/load_progress.hpp"
+ 
++#include <algorithm>
+ #include <cstring>
+ #include <utility>
+ 
+@@ -16,8 +20,86 @@ struct Checkpoint {
+     uint64_t pack_identity;
+ };
+ static_assert(sizeof(Checkpoint) == 32);
++
++constexpr int64_t whole_steps(int64_t cells) { return (cells + KvStep - 1) / KvStep * KvStep; }
++
++// Whether `bytes` are free above what the tier leaves to others.
++bool has_room(const core::ExpertTier& tier, uint64_t bytes) {
++    uint64_t free = 0, total = 0;
++    std::string err;
++    return core::device_memory(-1, free, total, err) && free >= tier.free_floor() + bytes;
++}
+ }  // namespace
+ 
++Result Model::back(int64_t cells) {
++    if (cells <= backed()) return {};
++    const int64_t want = std::min<int64_t>(capacity, whole_steps(cells));
++    const uint64_t need = kv.growth(want);
++    check(cudaStreamSynchronize(stream));
++    const bool full = !has_room(*tier, need + TierRoom);
++    if (full) {
++        // The copies beside homes go first, then the coldest ones of a tier of copies. The start left room for the full
++        // window beside the least tier, so its end may also take the spare room.
++        tier->settle();
++        tier->shrink();
++        if (!has_room(*tier, need + TierRoom) && !tier->lend(need + TierRoom) && !has_room(*tier, need) && !tier->lend(need))
++            tier->lend_all();
++    }
++    std::string err;
++    bool refused = false;
++    const bool ok = kv.back(want, kv_pool, stream, refused, err, tier->free_floor());
++    if (full) reopen_tier();
++    if (!ok) return {kv.usable() ? Status::Refused : Status::Error,
++                     "minicpm5: the KV cannot grow to " + std::to_string(want) + " tokens: " + err};
++    basalt::log::info("basalt minicpm5", "KV grows to %lld of %d tokens (%llu MiB), %lld expert slots", (long long) want,
++                      capacity, (unsigned long long) (kv_bytes() >> 20), (long long) tier->slots());
++    return {};
++}
++
++void Model::trim(int64_t cells) {
++    const int64_t keep = std::max(KvStep, whole_steps(cells));
++    // A step either way is kept: a turn asked again would only take it back.
++    if (kv.empty() || kv.backed() < keep + 2 * KvStep) return;
++    kv.trim(keep, kv_pool);
++    reopen_tier();
++    basalt::log::info("basalt minicpm5", "KV shrinks to %lld of %d tokens (%llu MiB), %lld expert slots", (long long) keep,
++                      capacity, (unsigned long long) (kv_bytes() >> 20), (long long) tier->slots());
++}
++
++// The slots the cache closed open again in the memory it left, with the experts they held.
++void Model::reopen_tier() {
++    if (!tier->closed_wanted(0) || !has_room(*tier, TierRoom + TierSegment)) return;
++    uint64_t free = 0, total = 0;
++    std::string err;
++    if (!core::device_memory(-1, free, total, err)) return;
++    tier->settle();
++    if (tier->partial_lend()) {
++        const int64_t mapped = tier->mapped_base();
++        if (!tier->reclaim_to(mapped + int64_t(free - tier->free_floor() - TierRoom), err))
++            basalt::log::warn("basalt minicpm5", "the expert tier stays small: %s", err.c_str());
++        if (tier->mapped_base() != mapped) return;
++    }
++    // Homes with copies beside them, or a tier that gave all its copies up.
++    if (!tier->reclaim(err, true)) basalt::log::warn("basalt minicpm5", "the expert tier stays small: %s", err.c_str());
++    tier->grow();
++}
++
++Result Session::kv_back(int64_t positions) try {
++    if (positions > m.capacity) return {Status::Refused, "minicpm5: context exceeded"};
++    return m.back(positions);
++} catch (const std::exception& e) { return error(e.what()); }
++
++void Session::kv_trim(int64_t positions) {
++    m.trim(positions);
++    valid = (int) std::min<int64_t>(valid, m.backed());
++}
++
++std::string Session::info_words() const {
++    std::string kv = m.int8_kv ? "kv=int8" : "kv=fp16";
++    if (m.kv_room()) kv += " " + core::kv_room_word(core::LoadProgress::cuda(m.device), m.kv_room(), m.capacity);
++    return core::tier_info_words(tiers, kv);
++}
++
+ size_t Session::running_bytes() const { return sizeof(Checkpoint); }
+ 
+ Result Session::running_state(int64_t pos, bool save, core::RunningState& state) {
+@@ -85,6 +167,8 @@ Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64
+             return error("incompatible saved KV layer");
+     check(cudaStreamSynchronize(m.stream));
+     reset_prefix(0);
++    m.trim(positions);
++    if (auto result = m.back(positions); !result.ok()) return result;
+     auto restore = [&](const core::ConversationBuffer& b, void* dst, size_t bytes) {
+         return b.visit(0, bytes, [&](const uint8_t* src, size_t n, size_t off) {
+             return core::device_copy((uint8_t*) dst + off, src, n, cudaMemcpyHostToDevice) == cudaSuccess;
+diff --git a/tests/models/minicpm5/checkpoint_round_trip.cpp b/tests/models/minicpm5/checkpoint_round_trip.cpp
+index 7e7fe9a..8777325 100644
+--- a/tests/models/minicpm5/checkpoint_round_trip.cpp
++++ b/tests/models/minicpm5/checkpoint_round_trip.cpp
+@@ -221,11 +221,64 @@ static int run(const char* pack, bool int8) {
+     return 0;
+ }
+ 
++// The cache grows past its first step, gives the memory back to a short prompt and takes it again for a restore.
++static int run_elastic(const char* pack, bool int8) {
++    model::LoadRequest req;
++    req.paths = {pack};
++    req.max_context = 32768;
++    if (int8) req.kv = "int8";
++    req.spec = models::minicpm5::VerifyRows;
++    req.draft = true;
++    model::Started started;
++    require(models::minicpm5::make_adapter()->start(req, started));
++    auto& session = *started.sessions.at(0);
++    const auto held = [&] { return session.kv_by_card().at(0).bytes; };
++    const auto start = held();
++    const int32_t text[] = {130072, 8448, 220, 2928, 357, 285, 4894, 304, 6918, 52, 130073};
++    std::vector<int32_t> prompt(24000);
++    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = text[i % std::size(text)];
++    const int64_t n = (int64_t) prompt.size();
++    model::PrefillRequest pre;
++    pre.tokens = prompt.data();
++    pre.n_tokens = (int) n;
++    require(session.prefill_chunk(pre));
++    const auto grown = held();
++    core::RunningState state;
++    std::vector<core::ConversationKv> before, after;
++    require(session.running_state(n, true, state));
++    require(session.save_cells(before, n));
++    pre.n_tokens = 64;
++    require(session.prefill_chunk(pre));
++    if (held() != start || grown <= start || session.save_cells(after, n).ok()) {
++        std::fprintf(stderr, "MiniCPM5 KV did not grow and shrink: %llu, %llu, %llu bytes\n", (unsigned long long) start,
++                     (unsigned long long) grown, (unsigned long long) held());
++        return 1;
++    }
++    require(session.restore_cells(before, n));
++    require(session.running_restored(n, state.head.data()));
++    require(session.save_cells(after, n));
++    const auto bytes = [](const core::ConversationBuffer& b) {
++        std::vector<uint8_t> out(b.size());
++        b.visit(0, out.size(), [&](const uint8_t* p, size_t k, size_t at) {
++            std::copy_n(p, k, out.data() + at);
++            return true;
++        });
++        return out;
++    };
++    for (size_t i = 0; i < before.size(); ++i)
++        if (bytes(before[i].k) != bytes(after[i].k) || bytes(before[i].v) != bytes(after[i].v) ||
++            bytes(before[i].k_scale) != bytes(after[i].k_scale) || bytes(before[i].v_scale) != bytes(after[i].v_scale)) {
++            std::fprintf(stderr, "MiniCPM5 KV changed across growth in layer %zu\n", i);
++            return 1;
++        }
++    return held() == grown ? 0 : 1;
++}
++
+ int main(int argc, char** argv) {
+     const char* pack = argc > 1 ? argv[1] : std::getenv("BASALT_MINICPM5_PACK");
+     int devices = 0;
+     if (!pack || !*pack || cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;
+ 
+-    if (run(pack, false)) return 1;
+-    return run(pack, true);
++    if (run(pack, false) || run(pack, true)) return 1;
++    return run_elastic(pack, false) || run_elastic(pack, true);
+ }
+diff --git a/tests/models/minicpm5/memory_plan.cpp b/tests/models/minicpm5/memory_plan.cpp
+index 2c3a2a7..3a6cca0 100644
+--- a/tests/models/minicpm5/memory_plan.cpp
++++ b/tests/models/minicpm5/memory_plan.cpp
+@@ -55,9 +55,22 @@ void check_plan(const core::ModelFile& file, bool draft) {
+         require(at(8192, room - 1).verdict == "no", "one byte short");
+         require(at(MaxContext + 1, 64ull << 30).verdict == "no", "model limit");
+     }
++    // A long window starts with one step of KV, takes the rest from the experts and is refused by its full size.
++    {
++        constexpr int64_t window = 262144;
++        const uint64_t scales = 2ull * layers * window * 8, step = 2ull * layers * KvStep * KV;
++        const auto grows = at(window, 7900ull << 20);
++        const auto& c = grows.cards.front();
++        require(c.kv == step + scales && c.kv_full == step * (window / KvStep) + scales, "elastic KV size");
++        require(grows.why.empty() && c.experts > c.experts_full && c.experts_full >= Layers - 1, "experts give way " + grows.why);
++        const uint64_t least = c.used() - c.expert_bytes - c.kv + c.kv_full + (256ull << 20) + (Layers - 1) * ((Blob + 255) / 256 * 256);
++        require(at(window, least).verdict == "ram" && at(window, least - 1).verdict == "no", "the full window must fit");
++    }
+     ask.req.expert_cache = (Layers - 1) * Experts;
+     ask.reads = std::make_shared<model::PackReads>();
+     const auto exact = at(8192, 64ull << 30);
++    const auto fixed = at(16384, 64ull << 30);
++    require(fixed.cards.front().kv == fixed.cards.front().kv_full, "a fixed cache backs the whole window");
+     require(exact.cards.front().experts == (Layers - 1) * Experts, "cache counts only routed layers");
+     const auto& card = exact.cards.front();
+     require(at(8192, card.used() + card.reserve + (256ull << 20) - 1).verdict == "no", "explicit cache must fit");

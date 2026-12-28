@@ -1,6 +1,6 @@
 # Everything that made these models faster
 
-One list for Qwen4 35B, Muse Glimmer 1.5 30B and Mistral 5 Nano 95B on one stock RX 7900 XTX. How the current setups compare with the previous ones is [at the end](#against-the-previous-setups).
+One list for Qwen4 35B, Muse Glimmer 1.5 30B and Mistral 5 Nano 95B on one stock RX 7900 XTX, and MiniCPM5 15B on NVIDIA cards. How the current setups compare with the previous ones is [at the end](#against-the-previous-setups).
 
 Each row was measured on its own, before and after that one change. The rows do not add up: they speed up different things, and some belong to an engine we have since replaced.
 
@@ -58,6 +58,16 @@ The engine is [Pyroclast](https://github.com/AlienTekOrigin/Pyroclast), unmodifi
 |---|---|---:|---|---|
 | Six CPU threads instead of four | The CPU calculates the experts that do not fit on the card | **+19%** | code, T=0, 153 → 182 tok/s; prose +11%, 121 → 134 | [run.sh](mistral-5-nano-95b/run.sh) |
 | More experts on the card | 0.75 GiB of VRAM left free instead of 2, up to 32 experts change places per step, huge pages for the rest in RAM | **+10%** | code, T=0, 182 → 201 tok/s; prose +6%, 132 → 139 | [run.sh](mistral-5-nano-95b/run.sh) |
+
+## MiniCPM5 15B on NVIDIA cards
+
+These rows compare whole setups with the best llama.cpp settings we found on the same card, not one change before and after.
+
+| What | How it works | Gain | Measured on | Where |
+|---|---|---:|---|---|
+| Conversation memory that grows, 8 GB | Basalt gives the KV its memory as the chat grows and takes it from the cache of experts | **+258%** | RTX 5060 Ti 8 GB, 254K window (llama.cpp 262K), code, T=0, 40.1 → 143.6 tok/s; prose 33.2 → 120.3 | [basalt.patch](minicpm5-15b/basalt.patch) |
+| Rare experts give way page by page, 12 GB | The KV grows with the chat, and the least used experts move to system RAM in 2 MB pages under the same address (cpm5) | **+75%** | RTX 3060, 262K window, code, T=0, 105.6 → 184.9 tok/s; prose 107.3 → 131.8 | [cpm5.patch](minicpm5-15b/cpm5.patch) |
+| The same on 16 GB | Twice the window of the 12 GB setup, with KV in 8 bits | **+25%** | RTX 5060 Ti 16 GB, 524K window (llama.cpp 328K), code, T=0, 182.8 → 229.1 tok/s; prose 156.2 → 170.3 | [cpm5.patch](minicpm5-15b/cpm5.patch) |
 
 ## Against the previous setups
 

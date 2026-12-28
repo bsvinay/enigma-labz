@@ -13,3 +13,5 @@ inkling-2-mini/maya-engine.log
 qwen4-35b-a3b-sc117/citri/build/
 mistral-5-nano-95b/pyroclast/
 mistral-5-nano-95b/weights/
+minicpm5-15b/build/
+minicpm5-15b/models/
