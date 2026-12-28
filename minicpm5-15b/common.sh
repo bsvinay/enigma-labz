@@ -54,3 +54,9 @@ source_tree() {
     git -C "$4" checkout -q FETCH_HEAD
     patch --batch --fuzz=0 -p1 -d "$4" < "$root/$3"
 }
+
+# One compile per core, but at most one per 2 GB of RAM.
+jobs_that_fit() {
+    local cores ram; cores=$(nproc); ram=$(awk '/MemAvailable/ {print int($2 / 2097152)}' /proc/meminfo)
+    echo $((ram < 1 ? 1 : ram < cores ? ram : cores))
+}

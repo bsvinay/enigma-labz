@@ -76,7 +76,7 @@ Two code words hidden in the text came back right in every run.
 * **One conversation in memory.** When you go back to another chat, everything after the part they share is read again. In our test Basalt also read the whole text again for a different question about it (last column above).
 * **The full window with the drafter is not timed** in these versions. Our longest run was 229,043 tokens on the RTX 5060 Ti 16 GB, with other weights and all KV reserved from the start: 29.0 tok/s, both code words found.
 * **Windows is not tested** with our patches.
-* **These scripts have not been run from scratch.** The numbers come from the same sources and settings, built separately. If something fails, please open an issue.
+* **The first start of the 8 GB folder is slow.** Building Basalt took about 17 minutes on 8 cores, cpm5 with its downloads under 5. We ran both folders from scratch on a rented Ubuntu 24.04 machine with an RTX 5060 Ti 16 GB. If something fails, please open an issue.
 
 ## Engines and licenses
 
